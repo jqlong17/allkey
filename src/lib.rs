@@ -5,6 +5,7 @@ pub mod error;
 pub mod import;
 pub mod mcp;
 pub mod notes;
+pub mod notes_blind;
 pub mod paths;
 pub mod presets;
 pub mod run;

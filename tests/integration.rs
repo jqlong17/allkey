@@ -501,7 +501,7 @@ fn test_mcp_protocol(vault_path: &Path, home: &Path, pass: &str, secret_openai: 
     .expect("initialize response");
     assert_eq!(resp["result"]["serverInfo"]["name"], "allkey");
 
-    // tools/list must ONLY expose allkey_list, allkey_scan, allkey_presets
+    // tools/list must ONLY expose AI-blind metadata and blind-migration tools (zero plaintext retrieval)
     let resp = handle_mcp_request(
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
         vault_path,
@@ -509,7 +509,17 @@ fn test_mcp_protocol(vault_path: &Path, home: &Path, pass: &str, secret_openai: 
     .expect("tools/list response");
     let tools = resp["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, vec!["allkey_list", "allkey_scan", "allkey_presets"]);
+    assert_eq!(
+        names,
+        vec![
+            "allkey_list",
+            "allkey_scan",
+            "allkey_presets",
+            "allkey_notes_list",
+            "allkey_notes_mask",
+            "allkey_notes_commit"
+        ]
+    );
 
     // tools/call allkey_presets
     let resp = handle_mcp_request(
@@ -1745,4 +1755,488 @@ fn test_v030_cloud_webdav_mkcol_put_get_autosync_and_offline_resilience() {
         .unwrap();
     assert!(out.status.success());
     assert!(!home_a.join(".allkey/cloud-webdav.cred").exists());
+}
+
+// ===========================================================================
+// v0.4.0 Tests: AI-Native 3-Step Blind Apple Notes Migration (`allkey notes`)
+// ===========================================================================
+
+#[test]
+fn test_v040_notes_blind_migration_all_8_messy_cases_with_auto_sync() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home-notes-v040");
+    let cloud_dir = tmp.path().join("cloud-sync-dir");
+    let notes_dir = tmp.path().join("local-notes");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cloud_dir).unwrap();
+    fs::create_dir_all(notes_dir.join("日常")).unwrap();
+
+    let pass = "v040-blind-notes-master-pass";
+
+    // Build realistic fake tokens dynamically (zero real secrets)
+    let k_cf = format!("{}{}", "cfut_", "9xK2mP7qL4nV8wR3jT6yB1cD5fG0hJ");
+    let k_resend = format!("{}{}", "re_", "8aB3cD5eF7gH9iJ1kL3mN5oP7qR9sT");
+    let k_ds_notta = format!("{}{}", "sk-", "1111aaaa2222bbbb3333cccc4444dddd");
+    let k_ds_paper = format!("{}{}", "sk-", "2222bbbb3333cccc4444dddd5555eeee");
+    let k_ds_sugar = format!("{}{}", "sk-", "3333cccc4444dddd5555eeee6666ffff");
+    let k_ds_onto = format!("{}{}", "sk-", "4444dddd5555eeee6666ffff7777aaaa");
+    let k_ts = format!("{}{}", "tskey-auth-", "k9X2pL8mN4qR7vB1-aBcDeFgHiJkLmNoPqR");
+    let k_zhipu = format!("{}{}", "0123456789abcdef0123456789abcdef", ".AbCdEfGh12345678");
+    let k_sub_tok = "aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW".to_string();
+    let k_skip_junk = "Zp9kL2mN7qR4vW8xB1cD6fG3hJ5tY0".to_string();
+
+    let all_real_secrets = [
+        &k_cf,
+        &k_resend,
+        &k_ds_notta,
+        &k_ds_paper,
+        &k_ds_sugar,
+        &k_ds_onto,
+        &k_ts,
+        &k_zhipu,
+        &k_sub_tok,
+        &k_skip_junk,
+    ];
+
+    // Construct an authentic messy Apple Notes HTML body covering all 8 real-world quirks
+    let messy_html = format!(
+        "<div><b>key</b></div>\
+         <div>pobbot API token</div>\
+         <div>请复制以下令牌并妥善保管，关闭后无法再次查看：</div>\
+         <div>{k_cf}</div>\
+         <div><br></div>\
+         <div>https://resend.com/api-keys?new=true</div>\
+         <div>{k_resend}</div>\
+         <div><br></div>\
+         <div>deepseek notta Mac os的 api key：{k_ds_notta}</div>\
+         <div>DeepSeek paperpocket key 是 {k_ds_paper}</div>\
+         <div>血糖助手，deepseek的key：{k_ds_sugar}</div>\
+         <div>deepseek 的本体 onto的 key : {k_ds_onto}</div>\
+         <div><br></div>\
+         <div>苹果的退款 <a href=\"https://reportaproblem.apple.com/\">https://reportaproblem.apple.com/</a></div>\
+         <div><br></div>\
+         <div>tailscale 的 token，90天过期，11月21日注册</div>\
+         <div>https://console.tailscale.com/admin/settings/keys</div>\
+         <div>{k_ts}</div>\
+         <div><br></div>\
+         <div>智谱 Zhipu Key：{k_zhipu}</div>\
+         <div>机场订阅：https://sub.example.com/api/v1/subscribe?token={k_sub_tok}&amp;flag=clash</div>\
+         <div>临时一次性测试乱码（不要导入）：{k_skip_junk}</div>"
+    );
+
+    fs::write(notes_dir.join("日常/key.html"), &messy_html).unwrap();
+    fs::write(
+        notes_dir.join("日常/购物清单.txt"),
+        "牛奶\n鸡蛋\n苹果的退款 https://reportaproblem.apple.com/\n",
+    )
+    .unwrap();
+
+    // 1. Init vault + enable `cloud dir` Auto-Sync
+    let out = allkey_bin()
+        .env("ALLKEY_HOME", &home)
+        .env("ALLKEY_PASSPHRASE", pass)
+        .env("ALLKEY_DISABLE_KEYRING", "1")
+        .args(["init", "--no-unlock", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "init failed: {}", String::from_utf8_lossy(&out.stderr));
+
+    let out = allkey_bin()
+        .env("ALLKEY_HOME", &home)
+        .env("ALLKEY_PASSPHRASE", pass)
+        .env("ALLKEY_DISABLE_KEYRING", "1")
+        .args(["cloud", "dir", cloud_dir.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "cloud dir failed: {}", String::from_utf8_lossy(&out.stderr));
+
+    // 2. Step 1: `allkey notes list --dir <notes_dir> --folder 日常 --json` (strictly ZERO plaintext!)
+    let list_out = allkey_bin()
+        .env("ALLKEY_HOME", &home)
+        .args([
+            "notes",
+            "list",
+            "--dir",
+            notes_dir.to_str().unwrap(),
+            "--folder",
+            "日常",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        list_out.status.success(),
+        "notes list failed: {}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let list_stdout = String::from_utf8_lossy(&list_out.stdout);
+    for secret in &all_real_secrets {
+        assert!(!list_stdout.contains(secret.as_str()), "notes list leaked plaintext!");
+    }
+    let notes_arr: Value = serde_json::from_str(&list_stdout).unwrap();
+    let arr = notes_arr.as_array().expect("notes list --json must be an array");
+    assert_eq!(arr.len(), 2);
+    let key_note = arr.iter().find(|n| n["title"] == "key").expect("key note missing");
+    assert_eq!(key_note["folder"], "日常");
+    assert_eq!(key_note["candidate_count"], 10);
+    assert!(key_note.get("body").is_none() && key_note.get("body_html").is_none());
+
+    let shop_note = arr
+        .iter()
+        .find(|n| n["title"] == "购物清单")
+        .expect("shopping note missing");
+    assert_eq!(shop_note["candidate_count"], 0);
+
+    // 3. Step 2: `allkey notes mask --dir <notes_dir> --title key --json`
+    let mask_out = allkey_bin()
+        .env("ALLKEY_HOME", &home)
+        .env("ALLKEY_PASSPHRASE", pass)
+        .env("ALLKEY_DISABLE_KEYRING", "1")
+        .args([
+            "notes",
+            "mask",
+            "--dir",
+            notes_dir.to_str().unwrap(),
+            "--title",
+            "key",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        mask_out.status.success(),
+        "notes mask failed: {}",
+        String::from_utf8_lossy(&mask_out.stderr)
+    );
+    let mask_stdout = String::from_utf8_lossy(&mask_out.stdout);
+    // CRITICAL: ZERO real secrets in masked output!
+    for secret in &all_real_secrets {
+        assert!(
+            !mask_stdout.contains(secret.as_str()),
+            "notes mask leaked real secret into stdout!"
+        );
+    }
+
+    let mask_json: Value = serde_json::from_str(&mask_stdout).unwrap();
+    let session_id = mask_json["session_id"].as_str().unwrap().to_string();
+    assert_eq!(mask_json["secret_count"], 10);
+    assert_eq!(mask_json["zero_plaintext"], true);
+    let masked_text = mask_json["masked_text"].as_str().unwrap();
+
+    // Ordinary URLs and Chinese context MUST be 100% preserved for AI semantic naming
+    assert!(masked_text.contains("https://resend.com/api-keys?new=true"));
+    assert!(masked_text.contains("苹果的退款 https://reportaproblem.apple.com/"));
+    assert!(masked_text.contains("https://console.tailscale.com/admin/settings/keys"));
+    assert!(masked_text.contains("deepseek notta Mac os的 api key：__SECRET_3__"));
+    assert!(masked_text.contains("DeepSeek paperpocket key 是 __SECRET_4__"));
+    assert!(masked_text.contains("血糖助手，deepseek的key：__SECRET_5__"));
+    assert!(masked_text.contains("deepseek 的本体 onto的 key : __SECRET_6__"));
+    assert!(masked_text.contains("tailscale 的 token，90天过期，11月21日注册"));
+    assert!(masked_text.contains("智谱 Zhipu Key：__SECRET_8__"));
+    assert!(masked_text.contains("https://sub.example.com/api/v1/subscribe?token=__SECRET_9__&flag=clash"));
+
+    // Verify encrypted temporary session file exists in ~/.cache/allkey/notes-mask-<id>.age with 0600 & age header
+    let session_file = home
+        .join(".cache/allkey")
+        .join(format!("notes-mask-{session_id}.age"));
+    assert!(session_file.is_file(), "encrypted mask session file must exist");
+    let raw_session_bytes = fs::read(&session_file).unwrap();
+    assert!(raw_session_bytes.starts_with(b"age-encryption.org/v1\n"));
+    let raw_session_lossy = String::from_utf8_lossy(&raw_session_bytes);
+    for secret in &all_real_secrets {
+        assert!(
+            !raw_session_lossy.contains(secret.as_str()),
+            "temporary session file must be age-encrypted with zero plaintext!"
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&session_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "mask session file must have 0600 permissions");
+    }
+
+    // 4. Step 3: Simulated AI semantic classification -> `allkey notes commit` (skips __SECRET_10__!)
+    let mapping = serde_json::json!([
+        {"placeholder": "__SECRET_1__", "name": "POBBOT_CF_API_TOKEN", "preset": "cloudflare", "note": "pobbot API token"},
+        {"placeholder": "__SECRET_2__", "name": "RESEND_API_KEY", "preset": "email", "note": "Resend API key"},
+        {"placeholder": "__SECRET_3__", "name": "DEEPSEEK_NOTTA_API_KEY", "preset": "ai", "note": "deepseek notta macOS"},
+        {"placeholder": "__SECRET_4__", "name": "DEEPSEEK_PAPERPOCKET_API_KEY", "preset": "ai", "note": "DeepSeek paperpocket"},
+        {"placeholder": "__SECRET_5__", "name": "DEEPSEEK_GLUCOSE_API_KEY", "preset": "ai", "note": "血糖助手 DeepSeek"},
+        {"placeholder": "__SECRET_6__", "name": "DEEPSEEK_ONTO_API_KEY", "preset": "ai", "note": "deepseek 本体 onto"},
+        {"placeholder": "__SECRET_7__", "name": "TS_AUTHKEY", "preset": "vpn", "note": "tailscale token 90天过期 11月21日注册"},
+        {"placeholder": "__SECRET_8__", "name": "ZHIPU_API_KEY", "preset": "ai", "note": "智谱 Zhipu GLM"},
+        {"placeholder": "__SECRET_9__", "name": "CLASH_SUB_TOKEN", "preset": "proxy", "note": "机场订阅 token"}
+    ]);
+    let mapping_str = serde_json::to_string(&mapping).unwrap();
+
+    let commit_out = allkey_bin()
+        .env("ALLKEY_HOME", &home)
+        .env("ALLKEY_PASSPHRASE", pass)
+        .env("ALLKEY_DISABLE_KEYRING", "1")
+        .args([
+            "notes",
+            "commit",
+            "--session",
+            &session_id,
+            "--mapping",
+            &mapping_str,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        commit_out.status.success(),
+        "notes commit failed: {}",
+        String::from_utf8_lossy(&commit_out.stderr)
+    );
+    let commit_stdout = String::from_utf8_lossy(&commit_out.stdout);
+    for secret in &all_real_secrets {
+        assert!(
+            !commit_stdout.contains(secret.as_str()),
+            "notes commit MUST NEVER output plaintext secret!"
+        );
+    }
+    let commit_json: Value = serde_json::from_str(&commit_stdout).unwrap();
+    assert_eq!(commit_json["status"], "committed");
+    assert_eq!(commit_json["imported_count"], 9);
+    assert_eq!(commit_json["skipped_count"], 1);
+    assert_eq!(commit_json["session_destroyed"], true);
+    assert_eq!(commit_json["zero_plaintext"], true);
+    assert_eq!(commit_json["cloud_sync"]["provider"], "dir");
+    assert_eq!(commit_json["cloud_sync"]["status"], "pushed");
+
+    // Verify temporary `.age` session file was securely destroyed!
+    assert!(
+        !session_file.exists(),
+        "temporary mask session file must be deleted after commit"
+    );
+
+    // Re-committing same session must fail cleanly
+    let replay_out = allkey_bin()
+        .env("ALLKEY_HOME", &home)
+        .env("ALLKEY_PASSPHRASE", pass)
+        .env("ALLKEY_DISABLE_KEYRING", "1")
+        .args([
+            "notes",
+            "commit",
+            "--session",
+            &session_id,
+            "--mapping",
+            &mapping_str,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!replay_out.status.success(), "replaying destroyed session must fail");
+
+    // 5. Verify decrypted vault.age AND synced cloud copy hold exact real secrets under semantic names
+    for vault_file in [home.join(".allkey/vault.age"), cloud_dir.join("vault.age")] {
+        let vault = decrypt_vault(&fs::read(&vault_file).unwrap(), pass).unwrap();
+        assert_eq!(vault.entries.len(), 9);
+        assert_eq!(vault.entries["POBBOT_CF_API_TOKEN"].value.as_deref(), Some(k_cf.as_str()));
+        assert_eq!(vault.entries["POBBOT_CF_API_TOKEN"].preset.as_deref(), Some("cloudflare"));
+        assert_eq!(vault.entries["RESEND_API_KEY"].value.as_deref(), Some(k_resend.as_str()));
+        assert_eq!(vault.entries["DEEPSEEK_NOTTA_API_KEY"].value.as_deref(), Some(k_ds_notta.as_str()));
+        assert_eq!(vault.entries["DEEPSEEK_PAPERPOCKET_API_KEY"].value.as_deref(), Some(k_ds_paper.as_str()));
+        assert_eq!(vault.entries["DEEPSEEK_GLUCOSE_API_KEY"].value.as_deref(), Some(k_ds_sugar.as_str()));
+        assert_eq!(vault.entries["DEEPSEEK_ONTO_API_KEY"].value.as_deref(), Some(k_ds_onto.as_str()));
+        assert_eq!(vault.entries["TS_AUTHKEY"].value.as_deref(), Some(k_ts.as_str()));
+        assert_eq!(vault.entries["TS_AUTHKEY"].preset.as_deref(), Some("vpn"));
+        assert_eq!(vault.entries["ZHIPU_API_KEY"].value.as_deref(), Some(k_zhipu.as_str()));
+        assert_eq!(vault.entries["CLASH_SUB_TOKEN"].value.as_deref(), Some(k_sub_tok.as_str()));
+        // Skipped junk token must NOT be present
+        assert!(vault.entries.values().all(|e| e.value.as_deref() != Some(k_skip_junk.as_str())));
+    }
+}
+
+#[test]
+fn test_v040_mcp_notes_blind_migration_end_to_end() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home-mcp-notes");
+    fs::create_dir_all(&home).unwrap();
+    let pass = "mcp-v040-notes-pass";
+
+    // Init vault
+    let out = allkey_bin()
+        .env("ALLKEY_HOME", &home)
+        .env("ALLKEY_PASSPHRASE", pass)
+        .env("ALLKEY_DISABLE_KEYRING", "1")
+        .args(["init", "--no-unlock", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    // Simulate Apple Notes HTML payload via ALLKEY_TEST_NOTES_JSON (cross-platform JXA payload test)
+    let k_ds = format!("{}{}", "sk-", "9988aabb7766ccdd5544eeff33221100");
+    let k_zhipu = format!("{}{}", "abcdef0123456789abcdef0123456789", ".ZzYyXx9876543210");
+    let mock_notes_path = tmp.path().join("apple-notes-mock.json");
+    let mock_notes = serde_json::json!([
+        {
+            "id": "x-coredata://NOTE-001",
+            "title": "key",
+            "folder": "Notes",
+            "modified_at": "2026-12-17T10:00:00Z",
+            "body_html": format!(
+                "<div>deepseek mcp 测试：{k_ds}</div><div>智谱：{k_zhipu}</div><div>退款 https://reportaproblem.apple.com/</div>"
+            )
+        }
+    ]);
+    fs::write(&mock_notes_path, serde_json::to_string(&mock_notes).unwrap()).unwrap();
+
+    // 1. Call MCP `allkey_notes_list` + `allkey_notes_mask` over stdio
+    let mut child = allkey_bin()
+        .env("ALLKEY_HOME", &home)
+        .env("ALLKEY_PASSPHRASE", pass)
+        .env("ALLKEY_DISABLE_KEYRING", "1")
+        .env("ALLKEY_TEST_NOTES_JSON", &mock_notes_path)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let reqs = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"allkey_notes_list","arguments":{}}}"#, "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"allkey_notes_mask","arguments":{"title":"key"}}}"#, "\n",
+    );
+    child.stdin.as_mut().unwrap().write_all(reqs.as_bytes()).unwrap();
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains(&k_ds), "MCP notes list/mask leaked DeepSeek key!");
+    assert!(!stdout.contains(&k_zhipu), "MCP notes list/mask leaked Zhipu key!");
+
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2);
+
+    let list_resp: Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(list_resp["result"]["isError"], false);
+    assert_eq!(list_resp["result"]["structuredContent"]["count"], 1);
+    assert_eq!(list_resp["result"]["structuredContent"]["notes"][0]["candidate_count"], 2);
+
+    let mask_resp: Value = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(mask_resp["result"]["isError"], false);
+    let mask_sc = &mask_resp["result"]["structuredContent"];
+    let session_id = mask_sc["session_id"].as_str().unwrap().to_string();
+    assert_eq!(mask_sc["secret_count"], 2);
+    assert_eq!(mask_sc["note_id"], "x-coredata://NOTE-001");
+    let masked_text = mask_sc["masked_text"].as_str().unwrap();
+    assert!(masked_text.contains("deepseek mcp 测试：__SECRET_1__"));
+    assert!(masked_text.contains("智谱：__SECRET_2__"));
+    assert!(masked_text.contains("https://reportaproblem.apple.com/"));
+
+    // 2. Call MCP `allkey_notes_commit` with AI semantic mapping
+    let commit_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "allkey_notes_commit",
+            "arguments": {
+                "session_id": session_id,
+                "mapping": [
+                    {"placeholder": "__SECRET_1__", "name": "DEEPSEEK_MCP_KEY", "preset": "ai", "note": "mcp test"},
+                    {"placeholder": "__SECRET_2__", "name": "ZHIPU_MCP_KEY", "preset": "ai", "note": "zhipu"}
+                ]
+            }
+        }
+    });
+
+    let mut child2 = allkey_bin()
+        .env("ALLKEY_HOME", &home)
+        .env("ALLKEY_PASSPHRASE", pass)
+        .env("ALLKEY_DISABLE_KEYRING", "1")
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child2.stdin.as_mut().unwrap(), "{}", commit_req).unwrap();
+    drop(child2.stdin.take());
+    let out2 = child2.wait_with_output().unwrap();
+    assert!(out2.status.success());
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(!stdout2.contains(&k_ds));
+    assert!(!stdout2.contains(&k_zhipu));
+
+    let commit_resp: Value = serde_json::from_str(stdout2.trim()).unwrap();
+    assert_eq!(commit_resp["result"]["isError"], false);
+    assert_eq!(commit_resp["result"]["structuredContent"]["imported_count"], 2);
+    assert_eq!(commit_resp["result"]["structuredContent"]["session_destroyed"], true);
+
+    let session_file = home
+        .join(".cache/allkey")
+        .join(format!("notes-mask-{session_id}.age"));
+    assert!(!session_file.exists());
+
+    let vault = decrypt_vault(&fs::read(home.join(".allkey/vault.age")).unwrap(), pass).unwrap();
+    assert_eq!(vault.entries["DEEPSEEK_MCP_KEY"].value.as_deref(), Some(k_ds.as_str()));
+    assert_eq!(vault.entries["ZHIPU_MCP_KEY"].value.as_deref(), Some(k_zhipu.as_str()));
+}
+
+#[test]
+fn test_v040_notes_mask_clipboard_and_mapping_file() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home-clip-mask");
+    fs::create_dir_all(&home).unwrap();
+    let pass = "clip-mask-pass-v040";
+
+    let out = allkey_bin()
+        .env("ALLKEY_HOME", &home)
+        .env("ALLKEY_PASSPHRASE", pass)
+        .env("ALLKEY_DISABLE_KEYRING", "1")
+        .args(["init", "--no-unlock", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    let clip_file = tmp.path().join("clip.txt");
+    let k_hf = format!("{}{}", "hf_", "AaBbCcDdEeFfGgHhIiJjKkLlMm1234");
+    fs::write(&clip_file, format!("HuggingFace token: {k_hf}\n")).unwrap();
+
+    let mask_out = allkey_bin()
+        .env("ALLKEY_HOME", &home)
+        .env("ALLKEY_PASSPHRASE", pass)
+        .env("ALLKEY_DISABLE_KEYRING", "1")
+        .env("ALLKEY_TEST_CLIPBOARD_FILE", &clip_file)
+        .args(["notes", "mask", "--clipboard", "--json"])
+        .output()
+        .unwrap();
+    assert!(mask_out.status.success());
+    let mask_json: Value = serde_json::from_slice(&mask_out.stdout).unwrap();
+    let sid = mask_json["session_id"].as_str().unwrap();
+    assert_eq!(mask_json["secret_count"], 1);
+    assert!(!mask_json["masked_text"].as_str().unwrap().contains(&k_hf));
+
+    let map_file = tmp.path().join("mapping.json");
+    fs::write(
+        &map_file,
+        r#"[{"placeholder":"__SECRET_1__","name":"HF_TOKEN","preset":"pkg","note":"from clipboard"}]"#,
+    )
+    .unwrap();
+
+    let commit_out = allkey_bin()
+        .env("ALLKEY_HOME", &home)
+        .env("ALLKEY_PASSPHRASE", pass)
+        .env("ALLKEY_DISABLE_KEYRING", "1")
+        .args([
+            "notes",
+            "commit",
+            "--session",
+            sid,
+            "--mapping-file",
+            map_file.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(commit_out.status.success());
+
+    let vault = decrypt_vault(&fs::read(home.join(".allkey/vault.age")).unwrap(), pass).unwrap();
+    assert_eq!(vault.entries["HF_TOKEN"].value.as_deref(), Some(k_hf.as_str()));
+    assert_eq!(vault.entries["HF_TOKEN"].preset.as_deref(), Some("pkg"));
 }

@@ -18,12 +18,41 @@
 
 ---
 
-## 还在用苹果备忘录明文记 API Key？10 秒加密搬家 + 多端云同步（`v0.3.0` 新增）
+## 还在用苹果备忘录明文记 API Key？AI 盲搬家 + 零知识云同步（`v0.4.0` 重磅升级）
 
-以前很多人把 OpenAI / DeepSeek / 硅基流动 / Cloudflare / GitHub / Resend 的明文 Key 混排记在一条苹果备忘录里——既怕泄露，换电脑又得一个个手动复制。现在只需 **3 行命令**：
+真实用户的苹果备忘录往往极其口语化且结构混乱：同一篇 `key` 备忘录里混杂着多行复制提示、控制台网址、4 把不同项目的 DeepSeek Key（如 `deepseek notta Mac os的 api key`、`血糖助手，deepseek的key`）、带过期备注的 Tailscale Token、无 `sk-` 前缀的智谱密钥，甚至夹着普通苹果退款网址。
+
+死板正则给 4 把 DeepSeek Key 起不出语义名字，但直接喂给云端 AI 又会泄露全部明文。**`v0.4.0` 推出真正 AI-Native 的 `allkey notes` 三步盲搬家协议**（CLI 与原生 MCP 同步支持）：
+
+```
+本地抽芯换代号（零明文落盘）  ──▶  AI 看语境精准起名归类  ──▶  本地回填加密入库 + 自动上云
+  allkey notes mask                只见 __SECRET_1__ 与中文备注        allkey notes commit
+```
 
 ```bash
-# 1) 在苹果备忘录里 Cmd+A / Cmd+C 复制整篇笔记，然后纯本地离线一键智能解析 + 脱敏确认入库（成功后自动清空剪贴板！）
+# Step 1) 零明文列出未锁定苹果备忘录（macOS 直读 Apple Notes；非 macOS 支持 --dir）
+allkey notes list --json
+# -> [{ "id": "...", "title": "key", "folder": "Notes", "modified_at": "...", "candidate_count": 8 }]
+
+# Step 2) 本地抽芯脱敏：普通网址与中文语境 100% 保留，疑似密钥全替换为 __SECRET_N__
+# 真实映射表用当前已解锁的主密码 age 加密暂存 ~/.cache/allkey/notes-mask-<session_id>.age（0600，15 分钟过期）
+allkey notes mask --title "key" --json
+# 也支持 --id <ID> / --file <路径> / --clipboard / --stdin
+
+# Step 3) 宿主 AI 阅读脱敏骨架、精准命名并跳过无关书签后，由本机回填明文加密写入 vault.age（自动触发 cloud Auto-Sync 并安全擦除临时 .age 会话文件）
+allkey notes commit --session <session_id> --mapping '[
+  {"placeholder":"__SECRET_1__","name":"POBBOT_CF_API_TOKEN","preset":"cloudflare","note":"pobbot API token"},
+  {"placeholder":"__SECRET_3__","name":"DEEPSEEK_NOTTA_API_KEY","preset":"ai","note":"deepseek notta macOS"},
+  {"placeholder":"__SECRET_4__","name":"DEEPSEEK_PAPERPOCKET_API_KEY","preset":"ai","note":"DeepSeek paperpocket"}
+]' --json
+```
+
+> 接入 MCP（`allkey mcp`）后，直接对 Claude Code / Antigravity / Codex 说一句「帮我把苹果备忘录里叫 `key` 的那篇盲搬家进 allkey」，AI 即可自动串联 `allkey_notes_list` → `allkey_notes_mask` → `allkey_notes_commit`，全程 **0 明文泄露**！
+
+当然，若你想完全离线不经 AI，也依然支持 `v0.3.0` 的剪贴板纯离线搬家与零知识云同步：
+
+```bash
+# 1) 纯本地离线一键解析剪贴板（成功后自动清空剪贴板）
 allkey paste --clipboard
 
 # 2) 开启零知识端到端加密云同步（云端只存 age 密文单文件，改完自动无感上云 Auto-Sync）：
@@ -37,8 +66,8 @@ allkey cloud icloud                                                             
 allkey cloud pull && allkey unlock
 ```
 
-- **100% 纯本地离线解析（绝不联网、绝不调外部 LLM）**：精准识别 `KEY=VALUE`、`export KEY="VALUE"`、中英文混排冒号/空格（如 `deepseek key：sk-...`、`cloudflare部署 cfut_...`、`resend发信=re_...`）、以及「上一行写中文备注（如 `公司 DeepSeek` / `# 硅基流动`），下一行直接贴 Token」的常见排版；同类多把钥匙自动编号（`OPENAI_API_KEY`、`OPENAI_API_KEY_2`）并保留原始中文备注。
-- **零知识端到端加密 + Auto-Sync**：每次执行 `set` / `set-file` / `import` / `paste` / `rm` 修改完本地 `vault.age` 后自动静默推送密文上云；断网或离线时仅打印温和提示，绝不回滚或损坏本地保存。
+- **高召回率本地抽芯脱敏器（Token Masker）**：精准识别 `sk-` / `cfut_` / `re_` / `tskey-` / `ghp_` / `gho_` / `github_pat_` / `AIza` / `AKIA` / `hf_` / `npm_` / `pypi-` / `xox[baprs]-`、智谱 GLM `<24+hex>.<10+alnum>`、JWT `eyJ...` 与高熵通用密钥（≥ 16 位且香农熵 ≥ 3.25）；普通网址与文件路径原样保留作为 AI 上下文，仅 URL query 中的高熵参数值（如 `?token=<长乱码>`）局部打码。
+- **零知识端到端加密 + Auto-Sync**：每次执行 `set` / `set-file` / `import` / `paste` / `notes commit` / `rm` 修改完本地 `vault.age` 后自动静默推送密文上云；断网或离线时仅打印温和提示，绝不回滚或损坏本地保存。
 
 ---
 
@@ -54,7 +83,7 @@ allkey cloud pull && allkey unlock
 - **底层零自造加密**：100% 采用官方标准 `age` 库（`scrypt` + `ChaCha20-Poly1305`）+ `zeroize` 内存擦除，加密为单个 `~/.allkey/vault.age`。即使哪天不用 `allkey`，直接 `age -d ~/.allkey/vault.age` 也能完整还原全部数据；配套 `allkey recovery` 一键生成离线高熵恢复码与 `.recovery.age` 应急救援包，杜绝忘密死锁。
 - **AI 盲用 + 防变形实时消音打码（`v0.2.0` 升级）**：`allkey run` 在内存中解密并注入子进程环境变量，采用 **4KB 有界滑动窗口**实时过滤 `stdout`/`stderr`（支持跨块拼接保护与 `\r` 进度条，永不撑爆内存），自动把长度 ≥ 6 密钥的**原文、标准 Base64（含 `echo $KEY | base64` 换行版）、URL-safe Base64、URL-encoded 及大小写 Hex** 统一抹为 `[REDACTED:<NAME>]`。
 - **真终端人类确认防越界落盘（`v0.2.0` 升级）**：`allkey apply`（非 `--dry-run`）强制校验真实交互终端（stdin & stderr 均为 TTY）并由真人输入 `y` 确认后才写出明文凭据，直接拦截后台越界 AI 子进程偷偷调用（返回 `tty_confirmation_required`；仅受控 CI 显式设置 `ALLKEY_PASSPHRASE` 时允许 `--yes`）。
-- **原生 MCP 只读元数据服务**：`allkey mcp` 从协议层拒绝返回任何密钥明文，只向宿主 AI 暴露 `allkey_list`、`allkey_scan`、`allkey_presets`。
+- **原生 MCP AI 盲用与盲搬家服务（`v0.4.0` 升级）**：`allkey mcp` 从协议层拒绝返回任何密钥明文，仅向宿主 AI 暴露 `allkey_list`、`allkey_scan`、`allkey_presets` 以及 `allkey_notes_list`、`allkey_notes_mask`、`allkey_notes_commit` 盲搬家工具集。
 - **零落盘本机原生/内核凭据缓存（`v0.2.0` 升级）**：`allkey init` 初始化后默认自动解锁（`--no-unlock` 可关），`unlock` 优先使用 macOS `/usr/bin/security -i -X <hex>` Keychain（免疫特殊字符/引号/换行）、Windows PowerShell DPAPI、Linux `secret-tool` 或 **Linux 内核内存密钥环 `keyctl`**（`keyctl padd ... @u` + `keyctl timeout` 内核级自动销毁，全程零磁盘落盘）。默认禁用 Base64 文件落盘回退（仅 `--allow-file-cache` 显式开启并告警），且在 `unlock`/`lock` 时自动擦除旧版遗留缓存文件。
 
 ---
@@ -182,6 +211,9 @@ allkey apply all
 | `allkey set-file <NAME> --file <path> [--target <path>] [--preset <p>] [--mode <octal>] [--json]` | 加密收纳多行配置文件 / 私钥（内部 base64 封装） |
 | `allkey import <ssh\|github\|npm\|pypi\|wireguard\|apple-dev\|proxy\|notes> [--file <path>] [--clipboard] [--dry-run] [--yes] [--json]` | 一键导入本机已有配置，或纯离线智能解析苹果备忘录明文批量加密入库 |
 | `allkey paste [--clipboard] [--clear-clipboard] [--stdin] [--file <path>] [--dry-run] [--yes] [--json]` | `allkey import notes` 顶层快捷命令：整篇苹果备忘录脱敏预览、一键入库并自动清空剪贴板 |
+| `allkey notes list [--folder <名>] [--dir <路径>] [--json]` | **AI 盲搬家 Step 1**：零明文列出未锁定苹果备忘录（macOS `osascript` JXA）或本地目录及候选密钥数量 |
+| `allkey notes mask [--title <标题> \| --id <ID> \| --file <路径> \| --clipboard \| --stdin] [--json]` | **AI 盲搬家 Step 2**：本地抽芯将密钥替换为 `__SECRET_N__`（保留网址与中文语境），映射表 `age` 加密暂存（`0600`，15 分钟过期） |
+| `allkey notes commit --session <ID> (--mapping <JSON> \| --mapping-file <路径>) [--json]` | **AI 盲搬家 Step 3**：按 AI 语义映射在本地内存还原明文写入 `vault.age`（触发 Auto-Sync），立即安全擦除临时 `.age` 文件 |
 | `allkey cloud <icloud\|github\|webdav\|dir\|push\|pull\|status\|off> [--json]` | **零知识加密云同步 + Auto-Sync**：一键绑定 iCloud Drive / 私有 GitHub 仓 / 坚果云等 WebDAV / 同步盘目录，改完自动上云 |
 | `allkey list [--preset <p>] [--json]` | **AI 安全目录**：只输出名称、类型、Preset、备注与更新时间，零明文 |
 | `allkey presets [--json]` | 查看内置 8 大场景预设及标准变量名模板 |
@@ -208,10 +240,13 @@ allkey apply all
 }
 ```
 
-协议层仅暴露 3 个工具，**任何试图获取密钥明文的调用都会被直接拒绝**：
+协议层仅暴露 6 个 AI 盲用/盲搬家工具，**任何试图获取密钥明文的调用都会被直接拒绝**：
 - `allkey_list`：列出密钥盒元数据目录（需用户先在终端 `allkey unlock`）
 - `allkey_scan`：本机零泄漏凭据盘点
 - `allkey_presets`：查询内置 8 大场景预设模板
+- `allkey_notes_list`：零明文列出未锁定苹果备忘录（或本地目录）元数据与疑似密钥数量
+- `allkey_notes_mask`：本地抽芯脱敏返回 `__SECRET_N__` 骨架并加密暂存映射表（15 分钟 TTL）
+- `allkey_notes_commit`：按 AI 语义映射本地回填加密写入 `vault.age`（自动云同步）并销毁临时会话文件
 
 ---
 

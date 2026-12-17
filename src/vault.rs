@@ -184,6 +184,45 @@ impl VaultData {
     }
 }
 
+/// Encrypt raw bytes using official `age` Passphrase mode (scrypt + ChaCha20-Poly1305).
+pub fn encrypt_bytes_age(plaintext: &[u8], passphrase: &str) -> Result<Vec<u8>> {
+    if passphrase.is_empty() {
+        return Err(AppError::invalid_input("Passphrase cannot be empty"));
+    }
+    let encryptor =
+        age::Encryptor::with_user_passphrase(SecretString::from(passphrase.to_owned()));
+    let mut encrypted = Vec::new();
+    let mut writer = encryptor
+        .wrap_output(&mut encrypted)
+        .map_err(|e| AppError::crypto(format!("Failed to initialize age encryptor: {e}")))?;
+    writer
+        .write_all(plaintext)
+        .map_err(|e| AppError::crypto(format!("Failed to encrypt payload: {e}")))?;
+    writer
+        .finish()
+        .map_err(|e| AppError::crypto(format!("Failed to finalize age ciphertext: {e}")))?;
+    Ok(encrypted)
+}
+
+/// Decrypt an `age` Passphrase ciphertext into zeroizing plaintext bytes.
+pub fn decrypt_bytes_age(ciphertext: &[u8], passphrase: &str) -> Result<Zeroizing<Vec<u8>>> {
+    if passphrase.is_empty() {
+        return Err(AppError::auth("Passphrase cannot be empty"));
+    }
+    let decryptor = age::Decryptor::new(ciphertext)
+        .map_err(|e| AppError::crypto(format!("Invalid age ciphertext: {e}")))?;
+    let identity = age::scrypt::Identity::new(SecretString::from(passphrase.to_owned()));
+    let mut reader = decryptor
+        .decrypt(std::iter::once(&identity as &dyn age::Identity))
+        .map_err(|_| AppError::auth("Failed to decrypt age payload: wrong passphrase or corrupted file"))?;
+
+    let mut decrypted = Zeroizing::new(Vec::new());
+    reader
+        .read_to_end(&mut decrypted)
+        .map_err(|e| AppError::auth(format!("Failed reading decrypted stream: {e}")))?;
+    Ok(decrypted)
+}
+
 /// Encrypt vault data using official `age` Passphrase mode (scrypt + ChaCha20-Poly1305).
 /// Output is a standard `.age` file decryptable by the official `age -d` CLI.
 pub fn encrypt_vault(vault: &VaultData, passphrase: &str) -> Result<Vec<u8>> {
@@ -194,39 +233,18 @@ pub fn encrypt_vault(vault: &VaultData, passphrase: &str) -> Result<Vec<u8>> {
         serde_json::to_vec_pretty(vault)
             .map_err(|e| AppError::crypto(format!("Failed to serialize vault: {e}")))?,
     );
-
-    let encryptor =
-        age::Encryptor::with_user_passphrase(SecretString::from(passphrase.to_owned()));
-    let mut encrypted = Vec::new();
-    let mut writer = encryptor
-        .wrap_output(&mut encrypted)
-        .map_err(|e| AppError::crypto(format!("Failed to initialize age encryptor: {e}")))?;
-    writer
-        .write_all(&plaintext)
-        .map_err(|e| AppError::crypto(format!("Failed to encrypt vault payload: {e}")))?;
-    writer
-        .finish()
-        .map_err(|e| AppError::crypto(format!("Failed to finalize age ciphertext: {e}")))?;
-    Ok(encrypted)
+    encrypt_bytes_age(&plaintext, passphrase)
 }
 
 /// Decrypt an `.age` vault file using the user passphrase.
 pub fn decrypt_vault(ciphertext: &[u8], passphrase: &str) -> Result<VaultData> {
-    if passphrase.is_empty() {
-        return Err(AppError::auth("Passphrase cannot be empty"));
-    }
-    let decryptor = age::Decryptor::new(ciphertext)
-        .map_err(|e| AppError::crypto(format!("Invalid age vault file: {e}")))?;
-    let identity = age::scrypt::Identity::new(SecretString::from(passphrase.to_owned()));
-    let mut reader = decryptor
-        .decrypt(std::iter::once(&identity as &dyn age::Identity))
-        .map_err(|_| AppError::auth("Failed to decrypt vault: wrong passphrase or corrupted file"))?;
-
-    let mut decrypted = Zeroizing::new(Vec::new());
-    reader
-        .read_to_end(&mut decrypted)
-        .map_err(|e| AppError::auth(format!("Failed reading decrypted vault stream: {e}")))?;
-
+    let decrypted = decrypt_bytes_age(ciphertext, passphrase).map_err(|e| {
+        if e.code == "auth_error" {
+            AppError::auth("Failed to decrypt vault: wrong passphrase or corrupted file")
+        } else {
+            e
+        }
+    })?;
     let vault: VaultData = serde_json::from_slice(&decrypted)
         .map_err(|e| AppError::crypto(format!("Vault JSON format is invalid: {e}")))?;
     Ok(vault)

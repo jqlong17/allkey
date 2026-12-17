@@ -18,9 +18,39 @@
 
 ---
 
-## Still Storing Plaintext API Keys in Apple Notes? Migrate & Cloud-Sync in 10 Seconds (`v0.3.0`)
+## Still Storing Plaintext API Keys in Apple Notes? AI-Native Blind Migration + Cloud Sync (`v0.4.0`)
 
-Copy your messy plaintext scratchpad from Apple Notes (`Cmd+A`, `Cmd+C`) and migrate everything into a single zero-knowledge `age`-encrypted vault with **3 commands**:
+Real-world Apple Notes are messy and conversational: a single note named `key` might mix multi-line copy banners, console URLs, 4 different project-specific DeepSeek keys with colloquial notes, Tailscale tokens with expiry reminders, Zhipu `<hex>.<alnum>` keys, and unrelated web bookmarks.
+
+Rigid regexes cannot invent accurate semantic names for 4 distinct project keys, yet sending raw notes to a cloud LLM would leak every secret. **`v0.4.0` introduces the AI-Native 3-step blind migration protocol (`allkey notes` CLI + native MCP tools):**
+
+```
+Local Secret Extraction (0 plaintext on disk)  ──▶  AI Semantic Naming & Triage  ──▶  Local Re-hydration & Auto-Sync
+            allkey notes mask                         Sees only __SECRET_N__ + context          allkey notes commit
+```
+
+```bash
+# Step 1) List unlocked Apple Notes (macOS JXA via osascript; use --dir on Linux/Windows) — strictly ZERO body output
+allkey notes list --json
+# -> [{ "id": "...", "title": "key", "folder": "Notes", "modified_at": "...", "candidate_count": 8 }]
+
+# Step 2) Extract & mask secrets locally into __SECRET_1__, __SECRET_2__, ...
+# Preserves ordinary URLs & human notes verbatim; encrypts the real map into ~/.cache/allkey/notes-mask-<id>.age (0600, 15m TTL)
+allkey notes mask --title "key" --json
+# Also supports --id <ID>, --file <path>, --clipboard, or --stdin
+
+# Step 3) Host AI reads the masked skeleton, names each secret, skips unrelated bookmarks, and commits locally
+# Decrypts session in memory -> writes real secrets into vault.age (triggers cloud Auto-Sync) -> securely wipes session .age file
+allkey notes commit --session <session_id> --mapping '[
+  {"placeholder":"__SECRET_1__","name":"POBBOT_CF_API_TOKEN","preset":"cloudflare","note":"pobbot API token"},
+  {"placeholder":"__SECRET_3__","name":"DEEPSEEK_NOTTA_API_KEY","preset":"ai","note":"deepseek notta macOS"},
+  {"placeholder":"__SECRET_4__","name":"DEEPSEEK_PAPERPOCKET_API_KEY","preset":"ai","note":"DeepSeek paperpocket"}
+]' --json
+```
+
+> With `allkey mcp` connected, simply ask Claude Code / Antigravity / Codex: *"Migrate my Apple Note titled `key` into allkey"* — it chains `allkey_notes_list` → `allkey_notes_mask` → `allkey_notes_commit` automatically with **zero plaintext ever reaching the LLM**.
+
+Prefer 100% offline migration without any AI? `v0.3.0`'s clipboard parser and zero-knowledge cloud sync work side by side:
 
 ```bash
 # 1) Parse messy notes 100% locally & offline -> masked preview -> encrypt into vault.age (auto-clears clipboard!)
@@ -37,8 +67,8 @@ allkey cloud icloud                                                             
 allkey cloud pull && allkey unlock
 ```
 
-- **100% local offline smart parser (zero network / zero LLM calls)**: Understands `KEY=VALUE`, `export KEY="VALUE"`, mixed labels/colons/spaces (`openai: sk-proj-...`, `cloudflare deploy cfut_...`, `gemini AIzaSy...`), and heading-above-token layouts (`Company DeepSeek` followed by the key on the next line). Automatically normalizes names & presets, numbers duplicates (`OPENAI_API_KEY`, `OPENAI_API_KEY_2`), and preserves original context in `note`.
-- **Zero-knowledge cloud Auto-Sync**: Once configured, every `set`, `set-file`, `import`, `paste`, or `rm` automatically pushes the updated encrypted `vault.age` to the cloud. When offline, local saves always succeed and print a gentle reminder to run `allkey cloud push` later.
+- **High-recall local Token Masker**: Detects `sk-`, `cfut_`, `re_`, `tskey-`, `ghp_`/`gho_`/`github_pat_`, `AIza`, `AKIA`, `hf_`, `npm_`, `pypi-`, `xox[baprs]-`, Zhipu `<24+hex>.<10+alnum>`, JWTs (`eyJ...`), and generic high-entropy secrets (length ≥ 16, Shannon entropy ≥ 3.25). Preserves ordinary URLs and file paths intact as AI context, masking only high-entropy URL query values (e.g. `?token=<secret>`).
+- **Zero-knowledge cloud Auto-Sync**: Once configured, every `set`, `set-file`, `import`, `paste`, `notes commit`, or `rm` automatically pushes the updated encrypted `vault.age` to the cloud. When offline, local saves always succeed and print a gentle reminder to run `allkey cloud push` later.
 
 ---
 
@@ -54,7 +84,7 @@ Developers in the AI coding era face three recurring credential headaches:
 - **Zero homegrown crypto + offline recovery**: Built 100% on the official Rust `age` crate (`scrypt` + `ChaCha20-Poly1305`) + `zeroize` memory scrubbing. Your entire vault is a single standard `~/.allkey/vault.age` file — decryptable anytime with upstream `age -d`. Run `allkey recovery` to generate a high-entropy offline recovery code (`AK-XXXX-...`) and `.recovery.age` emergency backup so you are never locked out.
 - **AI-blind execution + anti-encoding sliding-window redactor (`v0.2.0`)**: `allkey run` decrypts required keys in memory, injects them into child env vars, and streams `stdout`/`stderr` through a **bounded 4KB sliding window** (cross-chunk boundary safe + `\r` progress-bar friendly), redacting plaintext, Standard Base64 (including `echo $KEY | base64`), URL-safe Base64, URL-encoded, and lower/upper Hex variants into `[REDACTED:<NAME>]`.
 - **Real-TTY human confirmation guard on `apply` (`v0.2.0`)**: Non-`--dry-run` `allkey apply` requires a real interactive terminal (`stdin` & `stderr` TTY) and explicit `y`/`yes` human confirmation before writing credentials to disk, blocking rogue background AI agent subprocesses with `tty_confirmation_required` (`--yes` is only permitted in controlled CI when `ALLKEY_PASSPHRASE` is explicitly set).
-- **Protocol-level metadata-only MCP server**: `allkey mcp` exposes only `allkey_list`, `allkey_scan`, and `allkey_presets`, refusing any plaintext secret retrieval at the protocol layer.
+- **Protocol-level AI-blind MCP server (`v0.4.0`)**: `allkey mcp` exposes only `allkey_list`, `allkey_scan`, `allkey_presets`, and the 3 blind-migration tools (`allkey_notes_list`, `allkey_notes_mask`, `allkey_notes_commit`), refusing any plaintext secret retrieval at the protocol layer.
 - **Zero-disk OS / kernel-memory session caching (`v0.2.0`)**: `allkey init` auto-unlocks by default (`--no-unlock` to skip). `unlock` delegates to macOS `/usr/bin/security -i -X <hex>` Keychain (immune to quotes/backslashes/newlines), Windows PowerShell DPAPI, Linux `secret-tool`, or **Linux kernel-memory `keyctl`** (`keyctl padd ... @u` + `keyctl timeout` kernel auto-expiry, zero disk writes). Base64 disk fallback is disabled by default (opt-in via `--allow-file-cache` with a prominent warning) and legacy `session-*.json` caches are scrubbed automatically on `unlock`/`lock`.
 
 ---
@@ -152,6 +182,9 @@ allkey apply all
 - `allkey set-file <NAME> --file <path> [--target <path>] [--preset <p>] [--mode <octal>] [--json]`
 - `allkey import <ssh|github|npm|pypi|wireguard|apple-dev|proxy|notes> [--file <path>] [--clipboard] [--dry-run] [--yes] [--json]`
 - `allkey paste [--clipboard] [--clear-clipboard] [--stdin] [--file <path>] [--dry-run] [--yes] [--json]` — shortcut for `allkey import notes` (offline Apple Notes migration with masked preview & clipboard auto-clear)
+- `allkey notes list [--folder <name>] [--dir <path>] [--json]` — list unlocked Apple Notes (macOS JXA) or local notes folder with candidate counts (zero plaintext)
+- `allkey notes mask [--title <title> | --id <id> | --file <path> | --clipboard | --stdin] [--json]` — locally extract secrets into `__SECRET_N__` placeholders and store the encrypted mapping in a 15-minute `0600` `.age` session file
+- `allkey notes commit --session <id> (--mapping <json> | --mapping-file <path>) [--json]` — re-hydrate real secrets locally into `vault.age` (triggering cloud Auto-Sync) and securely destroy the temporary session file
 - `allkey cloud <icloud|github|webdav|dir|push|pull|status|off> [--json]` — zero-knowledge encrypted cloud sync (iCloud Drive, strictly private GitHub repo, WebDAV, synced folder) with Auto-Sync
 - `allkey list [--preset <p>] [--json]` — AI-safe metadata catalog (zero plaintext)
 - `allkey presets [--json]`
@@ -159,7 +192,7 @@ allkey apply all
 - `allkey run [-k <NAME> ...] [--preset <p> ...] [--all] -- <CMD> [ARGS...]`
 - `allkey apply [<preset>|all] [--dry-run] [--yes] [--json]`
 - `allkey sync [--dir <path> | --git <repo> | --ssh <user@host:path>] [--json]`
-- `allkey mcp` — native stdio JSON-RPC 2.0 MCP server (`allkey_list`, `allkey_scan`, `allkey_presets` only)
+- `allkey mcp` — native stdio JSON-RPC 2.0 MCP server (`allkey_list`, `allkey_scan`, `allkey_presets`, `allkey_notes_list`, `allkey_notes_mask`, `allkey_notes_commit` only)
 
 ---
 

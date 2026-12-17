@@ -14,6 +14,10 @@ use crate::notes::{
     parse_notes_text, print_masked_preview_table, read_clipboard_text, read_notes_from_file,
     read_notes_from_stdin, read_notes_interactive_tty,
 };
+use crate::notes_blind::{
+    commit_note_session, list_notes, mask_note_and_create_session, parse_mapping_json,
+    NoteMaskSource,
+};
 use crate::paths::{
     expand_tilde_path, load_config, resolve_vault_path, save_config, AllkeyConfig,
 };
@@ -192,6 +196,11 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// AI-Native 3-step blind Apple Notes migration: list -> local mask -> AI classify -> local commit
+    Notes {
+        #[command(subcommand)]
+        action: NotesCommand,
+    },
     /// AI-safe catalog: list entry metadata only (zero plaintext)
     List {
         /// Filter by preset name
@@ -350,6 +359,64 @@ pub enum CloudCommand {
     },
     /// Disable cloud sync and clear stored WebDAV credentials (keeps vault.age intact)
     Off {
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NotesCommand {
+    /// List unlocked Apple Notes (macOS) or local notes directory with candidate counts (zero plaintext)
+    List {
+        /// Filter notes by folder name
+        #[arg(long)]
+        folder: Option<String>,
+        /// Cross-platform local directory containing .txt/.md/.html notes (alternative to macOS Apple Notes)
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
+        /// Output structured JSON array
+        #[arg(long)]
+        json: bool,
+    },
+    /// Locally extract and mask secrets into __SECRET_N__ placeholders (zero plaintext skeleton for AI)
+    Mask {
+        /// Match an unlocked Apple Note (or --dir file) by title
+        #[arg(long, conflicts_with_all = ["id", "file", "clipboard", "stdin"])]
+        title: Option<String>,
+        /// Match an unlocked Apple Note (or --dir file) by exact ID from `allkey notes list`
+        #[arg(long, conflicts_with_all = ["title", "file", "clipboard", "stdin"])]
+        id: Option<String>,
+        /// Optional folder name filter when resolving --title
+        #[arg(long)]
+        folder: Option<String>,
+        /// Cross-platform local notes directory when resolving --title or --id
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
+        /// Read note content from a local text/markdown/HTML file
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["title", "id", "clipboard", "stdin"])]
+        file: Option<PathBuf>,
+        /// Read note content from the OS clipboard
+        #[arg(long, conflicts_with_all = ["title", "id", "file", "stdin"])]
+        clipboard: bool,
+        /// Read note content from stdin
+        #[arg(long, conflicts_with_all = ["title", "id", "file", "clipboard"])]
+        stdin: bool,
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Decrypt local mask session, apply AI semantic mapping into vault.age, and destroy session file
+    Commit {
+        /// Mask session ID returned by `allkey notes mask`
+        #[arg(long, value_name = "SESSION_ID")]
+        session: String,
+        /// JSON array mapping placeholders to semantic vault entries
+        #[arg(long, value_name = "JSON", conflicts_with = "mapping_file")]
+        mapping: Option<String>,
+        /// Path to a JSON file containing the placeholder mapping array
+        #[arg(long, value_name = "PATH", conflicts_with = "mapping")]
+        mapping_file: Option<PathBuf>,
         /// Output structured JSON
         #[arg(long)]
         json: bool,
@@ -759,6 +826,8 @@ pub fn execute(cli: Cli) -> Result<i32> {
             yes,
             as_json,
         ),
+
+        Commands::Notes { action } => execute_notes_blind(&vault_path, action),
 
         Commands::List {
             preset,
@@ -1374,4 +1443,138 @@ fn execute_notes_import(
     }
 
     Ok(0)
+}
+
+fn execute_notes_blind(vault_path: &Path, action: NotesCommand) -> Result<i32> {
+    match action {
+        NotesCommand::List {
+            folder,
+            dir,
+            json: as_json,
+        } => {
+            let items = list_notes(folder.as_deref(), dir.as_deref())?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&items).unwrap());
+            } else if items.is_empty() {
+                println!("No unlocked notes found (0 items).");
+            } else {
+                println!(
+                    "{:<28} {:<16} {:<10} {:<26} {}",
+                    "TITLE", "FOLDER", "CANDIDATES", "MODIFIED", "ID"
+                );
+                println!("{}", "-".repeat(96));
+                for item in &items {
+                    println!(
+                        "{:<28} {:<16} {:<10} {:<26} {}",
+                        item.title,
+                        item.folder,
+                        item.candidate_count,
+                        item.modified_at,
+                        item.id
+                    );
+                }
+            }
+            Ok(0)
+        }
+
+        NotesCommand::Mask {
+            title,
+            id,
+            folder,
+            dir,
+            file,
+            clipboard,
+            stdin,
+            json: as_json,
+        } => {
+            let implicit_stdin = !stdin
+                && !clipboard
+                && file.is_none()
+                && title.is_none()
+                && id.is_none()
+                && !io::stdin().is_terminal();
+            let source = NoteMaskSource {
+                title,
+                id,
+                folder,
+                dir,
+                file,
+                clipboard,
+                stdin: stdin || implicit_stdin,
+            };
+            let report = mask_note_and_create_session(vault_path, &source, true)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                println!(
+                    "Masked {} secret(s) locally (session: {}, expires: {}, zero plaintext):",
+                    report.secret_count, report.session_id, report.expires_at
+                );
+                if let Some(t) = &report.note_title {
+                    println!("Note: {t}");
+                }
+                println!("--- MASKED SKELETON (SAFE FOR AI) ---");
+                println!("{}", report.masked_text);
+                println!("--- END MASKED SKELETON ---");
+                println!(
+                    "\nNext: let AI classify placeholders, then run:\n  allkey notes commit --session {} --mapping '[...]'",
+                    report.session_id
+                );
+            }
+            Ok(0)
+        }
+
+        NotesCommand::Commit {
+            session,
+            mapping,
+            mapping_file,
+            json: as_json,
+        } => {
+            let raw_mapping = if let Some(m) = mapping {
+                m
+            } else if let Some(mf) = mapping_file {
+                let expanded = expand_tilde_path(&mf)?;
+                if !expanded.is_file() {
+                    return Err(AppError::not_found(format!(
+                        "Mapping file not found: {}",
+                        expanded.display()
+                    )));
+                }
+                fs::read_to_string(&expanded).map_err(|e| {
+                    AppError::io(&format!("Failed reading mapping file {}", expanded.display()), e)
+                })?
+            } else {
+                return Err(AppError::invalid_input(
+                    "Specify either --mapping '<JSON>' or --mapping-file <PATH>",
+                ));
+            };
+
+            let parsed = parse_mapping_json(&raw_mapping)?;
+            let report = commit_note_session(vault_path, &session, &parsed, true)?;
+
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                println!(
+                    "Committed {} secret(s) into {} ({} skipped; mask session '{}' destroyed, zero plaintext):",
+                    report.imported_count,
+                    vault_path.display(),
+                    report.skipped_count,
+                    report.session_id
+                );
+                for entry in &report.entries {
+                    println!(
+                        "  + {} [{}] {}",
+                        entry.name,
+                        entry.preset.as_deref().unwrap_or("custom"),
+                        entry.note.as_deref().unwrap_or("")
+                    );
+                }
+                if let Some(cs) = &report.cloud_sync {
+                    print_auto_sync_outcome(cs);
+                }
+            }
+            Ok(0)
+        }
+    }
 }
