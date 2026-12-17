@@ -27,10 +27,11 @@
 3. **换新电脑配环境像搬家**：每换一台 Mac / Linux 家庭服务器 / Windows 台式机，都要花半天重新配梯子、回家 VPN、SSH、GitHub、Cloudflare 和各种大模型 Key。
 
 `allkey` 用一个**纯 Rust 零 C 依赖单文件二进制**一次性解决这三件事：
-- **底层零自造加密**：100% 采用官方标准 `age` 库（`scrypt` + `ChaCha20-Poly1305`）+ `zeroize` 内存擦除，加密为单个 `~/.allkey/vault.age`。即使哪天不用 `allkey`，直接 `age -d ~/.allkey/vault.age` 也能完整还原全部数据。
-- **AI 盲用 + 实时消音打码**：`allkey run` 在内存中解密并注入子进程环境变量，同时实时过滤子进程 `stdout` 和 `stderr`，任何长度 ≥ 6 的已注入密钥明文一旦出现在日志或报错里，立即替换为 `[REDACTED:<NAME>]`。
+- **底层零自造加密**：100% 采用官方标准 `age` 库（`scrypt` + `ChaCha20-Poly1305`）+ `zeroize` 内存擦除，加密为单个 `~/.allkey/vault.age`。即使哪天不用 `allkey`，直接 `age -d ~/.allkey/vault.age` 也能完整还原全部数据；配套 `allkey recovery` 一键生成离线高熵恢复码与 `.recovery.age` 应急救援包，杜绝忘密死锁。
+- **AI 盲用 + 防变形实时消音打码（`v0.2.0` 升级）**：`allkey run` 在内存中解密并注入子进程环境变量，采用 **4KB 有界滑动窗口**实时过滤 `stdout`/`stderr`（支持跨块拼接保护与 `\r` 进度条，永不撑爆内存），自动把长度 ≥ 6 密钥的**原文、标准 Base64（含 `echo $KEY | base64` 换行版）、URL-safe Base64、URL-encoded 及大小写 Hex** 统一抹为 `[REDACTED:<NAME>]`。
+- **真终端人类确认防越界落盘（`v0.2.0` 升级）**：`allkey apply`（非 `--dry-run`）强制校验真实交互终端（stdin & stderr 均为 TTY）并由真人输入 `y` 确认后才写出明文凭据，直接拦截后台越界 AI 子进程偷偷调用（返回 `tty_confirmation_required`；仅受控 CI 显式设置 `ALLKEY_PASSPHRASE` 时允许 `--yes`）。
 - **原生 MCP 只读元数据服务**：`allkey mcp` 从协议层拒绝返回任何密钥明文，只向宿主 AI 暴露 `allkey_list`、`allkey_scan`、`allkey_presets`。
-- **本机免重复输密码**：`allkey unlock` 委托操作系统原生凭据层（macOS `/usr/bin/security` Keychain、Windows PowerShell DPAPI、Linux `secret-tool` 或 `0600` 限时 session 文件），无须安装 OpenSSL 或 libdbus C 头文件。
+- **零落盘本机原生/内核凭据缓存（`v0.2.0` 升级）**：`allkey init` 初始化后默认自动解锁（`--no-unlock` 可关），`unlock` 优先使用 macOS `/usr/bin/security -i -X <hex>` Keychain（免疫特殊字符/引号/换行）、Windows PowerShell DPAPI、Linux `secret-tool` 或 **Linux 内核内存密钥环 `keyctl`**（`keyctl padd ... @u` + `keyctl timeout` 内核级自动销毁，全程零磁盘落盘）。默认禁用 Base64 文件落盘回退（仅 `--allow-file-cache` 显式开启并告警），且在 `unlock`/`lock` 时自动擦除旧版遗留缓存文件。
 
 ---
 
@@ -84,11 +85,11 @@ sudo cp target/release/allkey /usr/local/bin/allkey
 ### 1. 在老电脑初始化并盘点收纳
 
 ```bash
-# 1) 初始化加密密钥盒（终端隐藏输入主密码，默认写入 ~/.allkey/vault.age）
+# 1) 初始化加密密钥盒（终端隐藏输入两遍主密码后默认自动解锁，无需再敲 unlock！）
 allkey init
 
-# 2) 解锁到操作系统原生凭据层（后续操作免重复输主密码）
-allkey unlock
+# 2) 生成离线应急恢复包（生成 AK-XXXX-... 高熵恢复码并导出 vault.recovery.age，恢复码不落盘）
+allkey recovery
 
 # 3) 零泄漏盘点本机已有凭据（绝不读取或打印任何密钥内容）
 allkey scan --json
@@ -148,9 +149,10 @@ allkey apply all
 
 | 命令 | 说明 |
 | --- | --- |
-| `allkey init [--vault <path>] [--force] [--json]` | 初始化标准 `.age` 密钥盒（支持 `--vault` / `ALLKEY_VAULT` / `~/.allkey/config.json` 自定义路径） |
-| `allkey unlock [--ttl <secs>] [--json]` | 校验主密码并写入操作系统原生凭据层（默认 8 小时过期） |
-| `allkey lock [--json]` | 立即清除本机解锁会话缓存 |
+| `allkey init [--vault <path>] [--force] [--no-unlock] [--ttl <secs>] [--json]` | 初始化标准 `.age` 密钥盒并默认自动解锁（`--no-unlock` 可关闭） |
+| `allkey unlock [--ttl <secs>] [--allow-file-cache] [--json]` | 校验主密码并写入 OS 原生/Linux 内核 `keyctl` 内存密钥环（默认禁止磁盘落盘，默认 8 小时过期） |
+| `allkey lock [--json]` | 立即清除本机解锁会话（含内核 `keyctl` / Keychain 与旧版遗留缓存擦除） |
+| `allkey recovery [--out <path>] [--json]` | 生成高熵易读离线恢复码（`AK-XXXX-...`，不落盘）并加密导出 `<vault>.recovery.age` 应急救援包 |
 | `allkey scan [--json]` | **零泄漏盘点**本机 8 大类凭据位置与权限状态，绝不读取内容 |
 | `allkey set <NAME> [--preset <p>] [--note "<说明>"] [--stdin] [--json]` | 终端隐藏输入或 `--stdin` 录入键值密钥（禁止明文命令行参数） |
 | `allkey set-file <NAME> --file <path> [--target <path>] [--preset <p>] [--mode <octal>] [--json]` | 加密收纳多行配置文件 / 私钥（内部 base64 封装） |
@@ -158,8 +160,8 @@ allkey apply all
 | `allkey list [--preset <p>] [--json]` | **AI 安全目录**：只输出名称、类型、Preset、备注与更新时间，零明文 |
 | `allkey presets [--json]` | 查看内置 8 大场景预设及标准变量名模板 |
 | `allkey rm <NAME> [--json]` | 从密钥盒删除条目 |
-| `allkey run [-k <NAME> ...] [--preset <p> ...] [--all] -- <CMD> [ARGS...]` | **AI 盲用执行**：内存解密注入环境变量 + 实时消音打码 `stdout`/`stderr` |
-| `allkey apply [<preset>\|all] [--dry-run] [--json]` | 按当前 OS 一键恢复/装配环境（备份已有文件 + `0600`/`0700` 权限） |
+| `allkey run [-k <NAME> ...] [--preset <p> ...] [--all] -- <CMD> [ARGS...]` | **AI 盲用执行**：内存解密注入环境变量 + 4KB 有界滑动窗口实时打码（原文 / Base64 / URL / Hex） |
+| `allkey apply [<preset>\|all] [--dry-run] [--yes] [--json]` | 按当前 OS 一键恢复/装配环境（需真 TTY 人类确认防越界 AI；仅 CI 配 `ALLKEY_PASSPHRASE` 允许 `--yes`） |
 | `allkey sync [--dir <path> \| --git <repo> \| --ssh <user@host:path>] [--json]` | 安全双向同步加密单文件 `vault.age`（覆盖前自动保留 `.bak`） |
 | `allkey mcp` | 启动原生 MCP（stdio JSON-RPC 2.0）只读元数据服务 |
 
@@ -193,15 +195,16 @@ allkey apply all
 
 ### 1. `allkey` 保护什么
 - **静态文件泄露防护**：磁盘与同步目录中只存在单个标准 `age` 加密文件（`scrypt` + `ChaCha20-Poly1305`），即使同步目录或私有 Git 仓库意外泄露，攻击者也无法在无主密码下解密。
-- **脱离工具可逃生**：`vault.age` 是 100% 标准 `age` 格式，使用官方 `age -d ~/.allkey/vault.age` 即可还原明文 JSON，零厂商锁定。
-- **防 AI 上下文与报错回显泄密**：`list` / `scan` / `mcp` 永不输出明文；`set` 拒绝明文 CLI 参数（防 `bash_history` / `ps`）；`run` 实时把 `stdout`/`stderr` 中长度 ≥ 6 的已注入密钥替换为 `[REDACTED:<NAME>]`。
+- **脱离工具可逃生 + 离线防死锁**：`vault.age` 与 `allkey recovery` 导出的 `.recovery.age` 均为 100% 标准 `age` 格式，使用官方 `age -d` 即可还原明文 JSON，零厂商锁定，也不怕遗忘主密码。
+- **防 AI 上下文、编码变形与越界落盘泄密**：`list` / `scan` / `mcp` 永不输出明文；`set` 拒绝明文 CLI 参数（防 `bash_history` / `ps`）；`run` 通过 4KB 有界滑动窗口实时抹除原文、标准/URL-safe Base64（含 `echo $KEY | base64`）、URL-encoded 与大小写 Hex 变形；`apply` 强制真 TTY 人类确认，直接封堵后台 AI 越界落盘偷看明文的旁路。
+- **零磁盘会话缓存**：macOS Keychain 通过 `security -i -X <hex>` 管道传输，Windows 使用 DPAPI，Linux 优先 `secret-tool` 与内核内存 `keyctl`（`keyctl timeout` 内核级销毁），默认彻底禁用 Base64 落盘缓存并自动擦除旧版遗留文件。
 - **防权限疏漏与误覆盖**：`apply` 与 `sync` 覆写任何文件前均保留 `.bak.<timestamp>`，并在 Unix 严格锁定 `0600`（`~/.ssh` 为 `0700`）。
 
 ### 2. `allkey` 不防什么（诚实边界）
-- **不防已沦陷的本机 Root / 同 UID 恶意进程**：当 `vault` 处于 `unlock` 状态时，运行在同用户权限下的恶意程序理论上可访问本机 Keychain / session 缓存或读取子进程 `/proc/<pid>/environ`。离开公用或高敏环境请执行 `allkey lock`。
-- **不防恶意子进程主动外传或变形编码输出**：`allkey run` 的实时消音能拦截意外打印/报错日志里的原样密钥，但无法阻止一个**恶意**子进程把环境变量做 Base64/切片后发往外部网络或绕过字面匹配。请只对可信工具/脚本执行 `allkey run`。
-- **不替代强主密码**：`scrypt` 虽能显著抬高离线暴力破解成本，但极弱主密码（如 `123456`）仍存在被字典撞库的风险。请使用 4~5 个随机词组成的长口令。
-- **Linux 无头服务器降级说明**：在未安装桌面 `secret-tool`（libsecret）的纯终端 Linux 服务器上，`allkey unlock` 会回退到 `~/.cache/allkey/session-*.json`（`0600` 权限 + 过期时间自动失效），其安全性等同于同权限本地文件；高敏服务器建议每次操作后执行 `allkey lock` 或缩短 `--ttl`。
+- **不防已沦陷的本机 Root / 同 UID 恶意进程**：当 `vault` 处于 `unlock` 状态时，运行在同用户权限下的恶意程序理论上可访问本机 Keychain / 内核 `@u` keyring 或读取子进程 `/proc/<pid>/environ`。离开公用或高敏环境请执行 `allkey lock`。
+- **不防恶意子进程主动外传或自定义混淆**：`allkey run` 的实时消音已封堵原文与常见 Base64 / URL / Hex 编码绕过，但无法阻止一个**恶意**子进程将环境变量按自定义算法拆分/加密后直接发往外部网络。请只对可信工具/脚本执行 `allkey run`。
+- **不替代强主密码**：`scrypt` 虽能显著抬高离线暴力破解成本，但极弱主密码（如 `123456`）仍存在被字典撞库的风险。请使用 4~5 个随机词组成的长口令，并执行 `allkey recovery` 妥善离线保存应急恢复码。
+- **Linux 无头服务器依赖说明**：在未安装桌面 `secret-tool` 的纯终端 Linux 上，建议安装 `keyutils`（`sudo apt install keyutils`）即可启用内核内存 `keyctl` 零落盘缓存；仅当你明确了解风险并传入 `allkey unlock --allow-file-cache` 时才会启用本地 `0600` 文件回退。
 
 ---
 

@@ -1,13 +1,14 @@
 use crate::error::{AppError, Result};
 use crate::paths::{atomic_write_secure, ensure_dir_secure};
-use age::secrecy::SecretString;
+use age::secrecy::{ExposeSecret, SecretString};
 use base64::Engine;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use zeroize::{Zeroize, Zeroizing};
 
 pub const VAULT_SCHEMA_VERSION: u32 = 1;
@@ -268,4 +269,86 @@ pub fn validate_entry_name(name: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+const RECOVERY_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+/// Generate a high-entropy (120-bit CSPRNG) human-readable offline recovery code:
+/// `AK-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX` (unambiguous 32-char alphabet, excluding 0/O/1/I).
+pub fn generate_recovery_code() -> Zeroizing<String> {
+    let identity = age::x25519::Identity::generate();
+    let raw_secret = identity.to_string();
+    let mut hasher = Sha256::new();
+    hasher.update(b"allkey-recovery-v1:");
+    hasher.update(raw_secret.expose_secret().as_bytes());
+    let mut digest = Zeroizing::new(hasher.finalize().to_vec());
+
+    let mut code = String::with_capacity(32);
+    code.push_str("AK");
+    for group in 0..6 {
+        code.push('-');
+        for j in 0..4 {
+            let idx = (digest[group * 4 + j] & 0x1F) as usize;
+            code.push(RECOVERY_ALPHABET[idx] as char);
+        }
+    }
+    digest.zeroize();
+    Zeroizing::new(code)
+}
+
+/// Derive the default recovery backup path (`<vault>.recovery.age`, stripping trailing `.age` if present).
+pub fn default_recovery_path(vault_path: &Path) -> PathBuf {
+    let raw = vault_path.to_string_lossy();
+    if let Some(stem) = raw.strip_suffix(".age") {
+        PathBuf::from(format!("{stem}.recovery.age"))
+    } else {
+        PathBuf::from(format!("{raw}.recovery.age"))
+    }
+}
+
+/// Encrypt a snapshot of the vault with a freshly generated high-entropy recovery code
+/// and write it atomically with `0600` permissions. The recovery code is NEVER written to disk.
+pub fn create_recovery_backup(vault: &VaultData, out_path: &Path) -> Result<Zeroizing<String>> {
+    let recovery_code = generate_recovery_code();
+    if let Some(parent) = out_path.parent() {
+        ensure_dir_secure(parent)?;
+    }
+    let ciphertext = encrypt_vault(vault, &recovery_code)?;
+    atomic_write_secure(out_path, &ciphertext, 0o600)?;
+    Ok(recovery_code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_recovery_code_format_and_uniqueness() {
+        let c1 = generate_recovery_code();
+        let c2 = generate_recovery_code();
+        assert_ne!(&*c1, &*c2);
+        for c in [&*c1, &*c2] {
+            assert!(c.starts_with("AK-"), "code must start with AK-: {c}");
+            let parts: Vec<&str> = c.split('-').collect();
+            assert_eq!(parts.len(), 7, "expected AK + 6 groups of 4: {c}");
+            assert_eq!(parts[0], "AK");
+            for grp in &parts[1..] {
+                assert_eq!(grp.len(), 4);
+                assert!(grp.bytes().all(|b| RECOVERY_ALPHABET.contains(&b)));
+                assert!(!grp.contains('0') && !grp.contains('O') && !grp.contains('1') && !grp.contains('I'));
+            }
+        }
+    }
+
+    #[test]
+    fn test_default_recovery_path_derivation() {
+        assert_eq!(
+            default_recovery_path(Path::new("/tmp/vault.age")),
+            PathBuf::from("/tmp/vault.recovery.age")
+        );
+        assert_eq!(
+            default_recovery_path(Path::new("/tmp/custom_vault")),
+            PathBuf::from("/tmp/custom_vault.recovery.age")
+        );
+    }
 }

@@ -27,10 +27,11 @@ Developers in the AI coding era face three recurring credential headaches:
 3. **Painful new-machine bootstrapping**: Every time you switch to a new Mac, Linux HomeLab server, or Windows workstation, reconfiguring proxy subscriptions, VPNs, SSH, GitHub, Cloudflare, and LLM keys eats half a day.
 
 `allkey` solves all three in a **single zero-C-dependency pure Rust binary**:
-- **Zero homegrown crypto**: Built 100% on the official Rust `age` crate (`scrypt` + `ChaCha20-Poly1305`) + `zeroize` memory scrubbing. Your entire vault is a single standard `~/.allkey/vault.age` file — decryptable anytime with the upstream `age -d` CLI.
-- **AI-blind execution + real-time redaction**: `allkey run` decrypts required keys in memory, injects them into child process env vars, and filters both `stdout` and `stderr` in real time — replacing any injected secret (length ≥ 6) with `[REDACTED:<NAME>]`.
+- **Zero homegrown crypto + offline recovery**: Built 100% on the official Rust `age` crate (`scrypt` + `ChaCha20-Poly1305`) + `zeroize` memory scrubbing. Your entire vault is a single standard `~/.allkey/vault.age` file — decryptable anytime with upstream `age -d`. Run `allkey recovery` to generate a high-entropy offline recovery code (`AK-XXXX-...`) and `.recovery.age` emergency backup so you are never locked out.
+- **AI-blind execution + anti-encoding sliding-window redactor (`v0.2.0`)**: `allkey run` decrypts required keys in memory, injects them into child env vars, and streams `stdout`/`stderr` through a **bounded 4KB sliding window** (cross-chunk boundary safe + `\r` progress-bar friendly), redacting plaintext, Standard Base64 (including `echo $KEY | base64`), URL-safe Base64, URL-encoded, and lower/upper Hex variants into `[REDACTED:<NAME>]`.
+- **Real-TTY human confirmation guard on `apply` (`v0.2.0`)**: Non-`--dry-run` `allkey apply` requires a real interactive terminal (`stdin` & `stderr` TTY) and explicit `y`/`yes` human confirmation before writing credentials to disk, blocking rogue background AI agent subprocesses with `tty_confirmation_required` (`--yes` is only permitted in controlled CI when `ALLKEY_PASSPHRASE` is explicitly set).
 - **Protocol-level metadata-only MCP server**: `allkey mcp` exposes only `allkey_list`, `allkey_scan`, and `allkey_presets`, refusing any plaintext secret retrieval at the protocol layer.
-- **OS-native session caching (no OpenSSL/libdbus C headers)**: `allkey unlock` delegates to macOS `/usr/bin/security` (Keychain via stdin), Windows PowerShell DPAPI (CurrentUser scope), or Linux `secret-tool` (falling back safely to a `0600` TTL-expiring session file on headless servers).
+- **Zero-disk OS / kernel-memory session caching (`v0.2.0`)**: `allkey init` auto-unlocks by default (`--no-unlock` to skip). `unlock` delegates to macOS `/usr/bin/security -i -X <hex>` Keychain (immune to quotes/backslashes/newlines), Windows PowerShell DPAPI, Linux `secret-tool`, or **Linux kernel-memory `keyctl`** (`keyctl padd ... @u` + `keyctl timeout` kernel auto-expiry, zero disk writes). Base64 disk fallback is disabled by default (opt-in via `--allow-file-cache` with a prominent warning) and legacy `session-*.json` caches are scrubbed automatically on `unlock`/`lock`.
 
 ---
 
@@ -80,11 +81,11 @@ sudo cp target/release/allkey /usr/local/bin/allkey
 ## 30-Second Quickstart
 
 ```bash
-# 1. Initialize an age-encrypted vault (~/.allkey/vault.age by default)
+# 1. Initialize an age-encrypted vault (~/.allkey/vault.age; auto-unlocks by default!)
 allkey init
 
-# 2. Unlock into OS-native credential cache
-allkey unlock
+# 2. Export an offline emergency recovery backup (recovery code is printed once, never saved to disk)
+allkey recovery
 
 # 3. Zero-leak scan of existing local credentials (never reads secret contents)
 allkey scan --json
@@ -103,13 +104,13 @@ allkey set-file ASC_P8_MAIN \
   --target "~/.appstoreconnect/private_keys/AuthKey_EXAMPLE123.p8" \
   --preset apple-dev
 
-# 6. AI-blind execution with real-time stdout/stderr redaction
+# 6. AI-blind execution with real-time anti-encoding stdout/stderr redaction
 allkey list --json
 allkey run --preset cloudflare -- npx wrangler deploy
 
 # 7. Sync encrypted vault.age across machines & bootstrap a new computer in 10s
 allkey sync --dir ~/Sync/allkey
-# On the new machine:
+# On the new machine (interactive TTY confirmation required):
 allkey unlock
 allkey apply all --dry-run --json
 allkey apply all
@@ -119,8 +120,9 @@ allkey apply all
 
 ## CLI Reference (All Management/Query Commands Support `--json`)
 
-- `allkey init [--vault <path>] [--force] [--json]`
-- `allkey unlock [--ttl <secs>] [--json]` / `allkey lock [--json]`
+- `allkey init [--vault <path>] [--force] [--no-unlock] [--ttl <secs>] [--json]`
+- `allkey unlock [--ttl <secs>] [--allow-file-cache] [--json]` / `allkey lock [--json]`
+- `allkey recovery [--out <path>] [--json]` — generate offline high-entropy recovery code (`AK-XXXX-...`) & export `<vault>.recovery.age`
 - `allkey scan [--json]` — zero-leak local credential inventory
 - `allkey set <NAME> [--preset <p>] [--note "<text>"] [--stdin] [--json]`
 - `allkey set-file <NAME> --file <path> [--target <path>] [--preset <p>] [--mode <octal>] [--json]`
@@ -129,7 +131,7 @@ allkey apply all
 - `allkey presets [--json]`
 - `allkey rm <NAME> [--json]`
 - `allkey run [-k <NAME> ...] [--preset <p> ...] [--all] -- <CMD> [ARGS...]`
-- `allkey apply [<preset>|all] [--dry-run] [--json]`
+- `allkey apply [<preset>|all] [--dry-run] [--yes] [--json]`
 - `allkey sync [--dir <path> | --git <repo> | --ssh <user@host:path>] [--json]`
 - `allkey mcp` — native stdio JSON-RPC 2.0 MCP server (`allkey_list`, `allkey_scan`, `allkey_presets` only)
 
@@ -155,15 +157,16 @@ Add to your AI coding host (Antigravity / Claude Code / Codex / Cursor):
 ## Security Architecture & Honest Threat Model
 
 ### What `allkey` Protects Against
-- **Encryption at rest & during sync**: Only a single standard `age` (`scrypt` + `ChaCha20-Poly1305`) ciphertext file ever touches disk or sync folders (Syncthing / iCloud / private Git / SSH). No lock-in: `age -d ~/.allkey/vault.age` recovers standard JSON anytime.
-- **Accidental AI & log leakage**: `list`, `scan`, and `mcp` never emit secret values; `set` refuses CLI value flags (protecting shell history and `ps`); `run` replaces any injected secret (≥ 6 chars) appearing in `stdout` or `stderr` with `[REDACTED:<NAME>]`.
+- **Encryption at rest & during sync + offline recovery**: Only a single standard `age` (`scrypt` + `ChaCha20-Poly1305`) ciphertext file ever touches disk or sync folders (Syncthing / iCloud / private Git / SSH). No lock-in: `age -d` recovers standard JSON anytime, and `allkey recovery` creates an offline emergency `.recovery.age` backup.
+- **Accidental AI, encoding bypass, & rogue disk-dump leakage**: `list`, `scan`, and `mcp` never emit secret values; `set` refuses CLI value flags (protecting shell history and `ps`); `run` streams through a bounded 4KB sliding window that redacts plaintext, Standard/URL-safe Base64 (including `echo $KEY | base64`), URL-encoded, and lower/upper Hex variants; `apply` enforces real-TTY human confirmation to block rogue AI subprocesses from dumping credentials to disk.
+- **Zero-disk session caching**: macOS Keychain uses `security -i -X <hex>`, Windows uses DPAPI, and Linux prefers `secret-tool` or kernel-memory `keyctl` (`keyctl timeout`). Base64 file caching is disabled by default and legacy session caches are scrubbed automatically.
 - **Clobbering & loose permissions**: `apply` and `sync` always save `.bak.<timestamp>` before overwriting and enforce `0600` (and `0700` on `~/.ssh`) on Unix.
 
 ### What `allkey` Does NOT Protect Against
-- **Compromised OS / root / same-UID malware**: While unlocked, processes running under the same user account may access the OS keychain/session cache or inspect child process environments. Run `allkey lock` when stepping away on shared hosts.
-- **Malicious child processes**: Real-time stdout/stderr redaction prevents accidental leaks in logs and stack traces, but cannot stop a *malicious* child binary from encoding secrets (e.g. Base64) or exfiltrating them over the network. Only run trusted tools under `allkey run`.
-- **Weak master passphrases**: `scrypt` slows brute-force attacks, but short dictionary passwords remain vulnerable. Use a strong multi-word passphrase.
-- **Headless Linux fallback**: When `secret-tool` (libsecret) is unavailable, `allkey unlock` falls back to `~/.cache/allkey/session-*.json` (`0600` + TTL expiration). On sensitive servers, prefer short `--ttl` values and run `allkey lock` after work.
+- **Compromised OS / root / same-UID malware**: While unlocked, processes running under the same user account may access the OS keychain / kernel `@u` keyring or inspect child process environments. Run `allkey lock` when stepping away on shared hosts.
+- **Malicious child processes using custom obfuscation or direct network exfiltration**: Real-time redaction blocks plaintext plus common Base64 / URL / Hex encoding bypasses, but cannot stop a *malicious* binary from applying custom ciphers or sending env vars directly over the network. Only run trusted tools under `allkey run`.
+- **Weak master passphrases**: `scrypt` slows brute-force attacks, but short dictionary passwords remain vulnerable. Use a strong multi-word passphrase and store an offline `allkey recovery` code safely.
+- **Headless Linux without `keyutils`**: On minimal Linux servers lacking both `secret-tool` and `keyctl`, install `keyutils` (`sudo apt install keyutils`) for zero-disk kernel-memory caching. Disk fallback is off by default and requires explicit opt-in via `allkey unlock --allow-file-cache`.
 
 ---
 

@@ -1,4 +1,7 @@
-use crate::apply::apply_presets;
+use crate::apply::{
+    apply_presets, confirm_apply_interactive, is_interactive_tty, verify_apply_authorization,
+    ApplyAuthMode,
+};
 use crate::error::{AppError, Result};
 use crate::import::import_target;
 use crate::mcp::run_mcp_stdio;
@@ -13,7 +16,10 @@ use crate::session::{
     DEFAULT_TTL_SECS,
 };
 use crate::sync::{sync_dir, sync_git, sync_ssh};
-use crate::vault::{load_vault, save_vault, validate_entry_name, VaultData, VaultEntry};
+use crate::vault::{
+    create_recovery_backup, default_recovery_path, load_vault, save_vault, validate_entry_name,
+    VaultData, VaultEntry,
+};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use std::fs;
@@ -39,20 +45,32 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Initialize a new age-encrypted vault with a master passphrase
+    /// Initialize a new age-encrypted vault with a master passphrase (auto-unlocks by default)
     Init {
         /// Overwrite existing vault file if present
         #[arg(long)]
         force: bool,
+        /// Do not automatically unlock vault after initialization
+        #[arg(long)]
+        no_unlock: bool,
+        /// Session expiration TTL in seconds for automatic unlock (default: 28800 = 8h)
+        #[arg(long, default_value_t = DEFAULT_TTL_SECS)]
+        ttl: u64,
+        /// Allow falling back to local 0600 file cache during auto-unlock if no OS keyring is available
+        #[arg(long)]
+        allow_file_cache: bool,
         /// Output structured JSON
         #[arg(long)]
         json: bool,
     },
-    /// Unlock vault into OS-native credential cache (Keychain / DPAPI / secret-tool / 0600 session)
+    /// Unlock vault into OS-native / kernel-memory credential cache (Keychain / DPAPI / secret-tool / keyctl)
     Unlock {
         /// Session expiration TTL in seconds (default: 28800 = 8h)
         #[arg(long, default_value_t = DEFAULT_TTL_SECS)]
         ttl: u64,
+        /// Explicitly allow falling back to 0600 disk session cache if no OS keyring / keyctl is available (not recommended)
+        #[arg(long)]
+        allow_file_cache: bool,
         /// Output structured JSON
         #[arg(long)]
         json: bool,
@@ -158,7 +176,7 @@ pub enum Commands {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
-    /// One-click restore/apply credentials for the current OS (backs up existing files, enforces 0600)
+    /// One-click restore/apply credentials for the current OS (requires real TTY human confirmation)
     Apply {
         /// Preset name (`proxy`, `vpn`, `ssh`, `ai`, `github`, `cloudflare`, `email`, `pkg`, `apple-dev`) or `all`
         #[arg(default_value = "all")]
@@ -166,6 +184,18 @@ pub enum Commands {
         /// Preview actions without modifying files or running external commands
         #[arg(long)]
         dry_run: bool,
+        /// Skip interactive TTY confirmation (ONLY permitted in unattended CI when ALLKEY_PASSPHRASE is set)
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate a high-entropy offline recovery code and export an emergency `.recovery.age` backup
+    Recovery {
+        /// Output path for the recovery-encrypted vault backup (default: <vault>.recovery.age)
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
         /// Output structured JSON
         #[arg(long)]
         json: bool,
@@ -193,7 +223,13 @@ pub fn execute(cli: Cli) -> Result<i32> {
     let vault_path = resolve_vault_path(cli.vault.as_deref())?;
 
     match cli.command {
-        Commands::Init { force, json: as_json } => {
+        Commands::Init {
+            force,
+            no_unlock,
+            ttl,
+            allow_file_cache,
+            json: as_json,
+        } => {
             if vault_path.exists() && !force {
                 return Err(AppError::invalid_input(format!(
                     "Vault already exists at {}. Pass --force to overwrite.",
@@ -213,24 +249,68 @@ pub fn execute(cli: Cli) -> Result<i32> {
                 }
             }
 
+            let mut unlocked = false;
+            let mut unlock_backend: Option<String> = None;
+            let mut unlock_expires: Option<String> = None;
+            let mut unlock_warning: Option<String> = None;
+
+            if !no_unlock {
+                match store_passphrase(&vault_path, &passphrase, ttl, allow_file_cache) {
+                    Ok(status) => {
+                        unlocked = true;
+                        unlock_backend = Some(status.backend);
+                        unlock_expires = status.expires_at;
+                        unlock_warning = status.warning;
+                    }
+                    Err(e) => {
+                        unlock_warning = Some(e.message);
+                    }
+                }
+            }
+
             if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "status": "initialized",
-                        "vault": vault_path.display().to_string(),
-                        "format": "age-passphrase-scrypt-chacha20poly1305"
-                    }))
-                    .unwrap()
-                );
+                let mut payload = json!({
+                    "status": "initialized",
+                    "vault": vault_path.display().to_string(),
+                    "format": "age-passphrase-scrypt-chacha20poly1305",
+                    "unlocked": unlocked
+                });
+                if let Some(b) = &unlock_backend {
+                    payload["backend"] = json!(b);
+                }
+                if let Some(exp) = &unlock_expires {
+                    payload["expires_at"] = json!(exp);
+                }
+                if let Some(warn) = &unlock_warning {
+                    payload["unlock_warning"] = json!(warn);
+                }
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
             } else {
                 println!("Initialized age-encrypted vault at {}", vault_path.display());
-                println!("Next steps: run `allkey scan` to discover existing credentials or `allkey unlock`.");
+                if unlocked {
+                    println!(
+                        "Vault automatically unlocked via {} (expires: {})",
+                        unlock_backend.as_deref().unwrap_or("keyring"),
+                        unlock_expires.as_deref().unwrap_or("session")
+                    );
+                    println!("Next steps: run `allkey scan` to discover existing credentials or `allkey set <NAME>`.");
+                } else if no_unlock {
+                    println!("Auto-unlock skipped (--no-unlock). Run `allkey unlock` when ready.");
+                } else {
+                    if let Some(warn) = &unlock_warning {
+                        eprintln!("Note: automatic unlock skipped — {warn}");
+                    }
+                    println!("Next steps: run `allkey scan` to discover existing credentials or `allkey unlock`.");
+                }
             }
             Ok(0)
         }
 
-        Commands::Unlock { ttl, json: as_json } => {
+        Commands::Unlock {
+            ttl,
+            allow_file_cache,
+            json: as_json,
+        } => {
             if !vault_path.exists() {
                 return Err(AppError::not_found(format!(
                     "Vault not found at {}. Run `allkey init` first.",
@@ -249,19 +329,19 @@ pub fn execute(cli: Cli) -> Result<i32> {
 
             // Verify passphrase against the vault before caching it
             let _ = load_vault(&vault_path, &passphrase)?;
-            let status = store_passphrase(&vault_path, &passphrase, ttl)?;
+            let status = store_passphrase(&vault_path, &passphrase, ttl, allow_file_cache)?;
 
             if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "status": "unlocked",
-                        "vault": vault_path.display().to_string(),
-                        "backend": status.backend,
-                        "expires_at": status.expires_at
-                    }))
-                    .unwrap()
-                );
+                let mut payload = json!({
+                    "status": "unlocked",
+                    "vault": vault_path.display().to_string(),
+                    "backend": status.backend,
+                    "expires_at": status.expires_at
+                });
+                if let Some(w) = &status.warning {
+                    payload["warning"] = json!(w);
+                }
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
             } else {
                 println!(
                     "Vault unlocked via {} (expires: {})",
@@ -580,10 +660,27 @@ pub fn execute(cli: Cli) -> Result<i32> {
         Commands::Apply {
             preset,
             dry_run,
+            yes,
             json: as_json,
         } => {
+            let has_env_passphrase = std::env::var("ALLKEY_PASSPHRASE")
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
+            let auth_mode = verify_apply_authorization(
+                dry_run,
+                yes,
+                is_interactive_tty(),
+                has_env_passphrase,
+            )?;
+
             let passphrase = resolve_passphrase(&vault_path, true)?;
             let vault = load_vault(&vault_path, &passphrase)?;
+
+            if auth_mode == ApplyAuthMode::InteractiveTtyRequired {
+                let preview = apply_presets(&vault, &preset, true)?;
+                confirm_apply_interactive(&preset, &preview)?;
+            }
+
             let report = apply_presets(&vault, &preset, dry_run)?;
 
             if as_json {
@@ -616,6 +713,46 @@ pub fn execute(cli: Cli) -> Result<i32> {
                         println!("      {detail}");
                     }
                 }
+            }
+            Ok(0)
+        }
+
+        Commands::Recovery { out, json: as_json } => {
+            let passphrase = resolve_passphrase(&vault_path, true)?;
+            let vault = load_vault(&vault_path, &passphrase)?;
+            let out_path = match out {
+                Some(p) => expand_tilde_path(&p)?,
+                None => default_recovery_path(&vault_path),
+            };
+            let recovery_code = create_recovery_backup(&vault, &out_path)?;
+
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "status": "recovery_created",
+                        "vault": vault_path.display().to_string(),
+                        "recovery_file": out_path.display().to_string(),
+                        "recovery_code": &*recovery_code,
+                        "entries_count": vault.entries.len(),
+                        "format": "age-passphrase-scrypt-chacha20poly1305",
+                        "warning": "Record this recovery code offline (write on paper or photograph). It is NOT saved to disk."
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!("Emergency recovery backup created: {}", out_path.display());
+                println!("Encrypted entries: {}", vault.entries.len());
+                println!();
+                println!("================================================================");
+                println!("  OFFLINE RECOVERY CODE (NOT SAVED TO DISK — RECORD IT NOW!)");
+                println!("  {}", &*recovery_code);
+                println!("================================================================");
+                println!();
+                println!("Write this code on paper or store it in a physical safe / offline photo.");
+                println!("If you ever forget your master passphrase, recover all keys with:");
+                println!("  allkey --vault {} unlock   (enter the recovery code)", out_path.display());
+                println!("  # or without allkey: age -d {}", out_path.display());
             }
             Ok(0)
         }

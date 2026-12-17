@@ -16,12 +16,16 @@ pub const DEFAULT_TTL_SECS: u64 = 8 * 3600; // 8 hours
 pub struct SessionStatus {
     pub backend: String,
     pub expires_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct SessionEnvelope {
     payload: String,
     expires_at: String,
+    #[serde(default)]
+    opt_in: bool,
 }
 
 fn vault_account_id(vault_path: &Path) -> String {
@@ -62,7 +66,7 @@ pub fn prompt_new_passphrase() -> Result<Zeroizing<String>> {
 
 /// Resolve passphrase using precedence:
 /// 1. `ALLKEY_PASSPHRASE` environment variable
-/// 2. OS-native unlocked session cache
+/// 2. OS-native / kernel-memory unlocked session cache
 /// 3. Interactive hidden prompt (if `allow_prompt` is true)
 pub fn resolve_passphrase(vault_path: &Path, allow_prompt: bool) -> Result<Zeroizing<String>> {
     if let Ok(env_pw) = std::env::var("ALLKEY_PASSPHRASE") {
@@ -89,10 +93,15 @@ pub fn store_passphrase(
     vault_path: &Path,
     passphrase: &str,
     ttl_secs: u64,
+    allow_file_cache: bool,
 ) -> Result<SessionStatus> {
-    let expires = Utc::now() + Duration::seconds(ttl_secs as i64);
+    let effective_ttl = ttl_secs.max(1);
+    let expires = Utc::now() + Duration::seconds(effective_ttl as i64);
     let expires_str = expires.to_rfc3339();
     let account = vault_account_id(vault_path);
+
+    // Always scrub any legacy v0.1.0 plaintext/Base64 ~/.cache/allkey/session-*.json files on unlock.
+    let _ = purge_legacy_session_files();
 
     #[cfg(target_os = "macos")]
     {
@@ -102,6 +111,7 @@ pub fn store_passphrase(
             return Ok(SessionStatus {
                 backend: "macos-keychain".to_string(),
                 expires_at: Some(expires_str),
+                warning: None,
             });
         }
     }
@@ -112,6 +122,7 @@ pub fn store_passphrase(
             return Ok(SessionStatus {
                 backend: "windows-dpapi".to_string(),
                 expires_at: Some(expires_str),
+                warning: None,
             });
         }
     }
@@ -119,53 +130,88 @@ pub fn store_passphrase(
     #[cfg(target_os = "linux")]
     {
         let disable_keyring = std::env::var("ALLKEY_DISABLE_KEYRING").ok().as_deref() == Some("1");
-        if !disable_keyring && store_linux_secret_tool(&account, passphrase).is_ok() {
-            let _ = write_expiry_meta(vault_path, &expires_str);
-            return Ok(SessionStatus {
-                backend: "linux-secret-tool".to_string(),
-                expires_at: Some(expires_str),
-            });
+        if !disable_keyring {
+            if store_linux_secret_tool(&account, passphrase).is_ok() {
+                let _ = write_expiry_meta(vault_path, &expires_str);
+                return Ok(SessionStatus {
+                    backend: "linux-secret-tool".to_string(),
+                    expires_at: Some(expires_str),
+                    warning: None,
+                });
+            }
+            if store_linux_keyctl(&account, passphrase, effective_ttl).is_ok() {
+                // Kernel keyring owns automatic expiration; zero disk writes needed.
+                let _ = remove_expiry_meta(vault_path);
+                return Ok(SessionStatus {
+                    backend: "linux-keyctl".to_string(),
+                    expires_at: Some(expires_str),
+                    warning: None,
+                });
+            }
         }
     }
 
-    // Fallback: ~/.cache/allkey/session-<id>.json (0600 + expiry)
     let _ = account;
+    if !allow_file_cache {
+        return Err(AppError::new(
+            "keyring_unavailable",
+            "No OS-native or kernel-memory keyring available (tried secret-tool and Linux keyctl). \
+             Disk-based Base64 session caching is disabled by default for security. \
+             Install `keyutils` (recommended, zero-disk kernel keyring) or `libsecret-tools`, \
+             set `ALLKEY_PASSPHRASE` in controlled CI, or explicitly opt in with `allkey unlock --allow-file-cache`.",
+        ));
+    }
+
     store_session_file(vault_path, passphrase, &expires_str)?;
+    let warning = "WARNING: Disk session cache enabled via --allow-file-cache (0600 Base64 file). \
+                   Prefer macOS Keychain, Windows DPAPI, or Linux `keyctl` (`keyutils`) for zero-disk caching.";
+    eprintln!("{warning}");
     Ok(SessionStatus {
         backend: "session-file-0600".to_string(),
         expires_at: Some(expires_str),
+        warning: Some(warning.to_string()),
     })
 }
 
 pub fn clear_passphrase(vault_path: &Path) -> Result<SessionStatus> {
     let account = vault_account_id(vault_path);
-    let mut cleared_backend = "none".to_string();
+    let mut cleared: Vec<&'static str> = Vec::new();
 
     #[cfg(target_os = "macos")]
     {
         if clear_macos_keychain(&account).is_ok() {
-            cleared_backend = "macos-keychain".to_string();
+            cleared.push("macos-keychain");
         }
     }
 
     #[cfg(target_os = "linux")]
     {
         if clear_linux_secret_tool(&account).is_ok() {
-            cleared_backend = "linux-secret-tool".to_string();
+            cleared.push("linux-secret-tool");
+        }
+        if matches!(clear_linux_keyctl(&account), Ok(true)) {
+            cleared.push("linux-keyctl");
         }
     }
 
     let _ = account;
-    if remove_session_file(vault_path)? {
-        if cleared_backend == "none" {
-            cleared_backend = "session-file-0600".to_string();
-        }
+    let removed_current = remove_session_file(vault_path)?;
+    let purged_legacy = purge_legacy_session_files().unwrap_or(0);
+    if removed_current || purged_legacy > 0 {
+        cleared.push("session-file-0600");
     }
     let _ = remove_expiry_meta(vault_path);
 
+    let backend = if cleared.is_empty() {
+        "none".to_string()
+    } else {
+        cleared.join("+")
+    };
+
     Ok(SessionStatus {
-        backend: cleared_backend,
+        backend,
         expires_at: None,
+        warning: None,
     })
 }
 
@@ -203,6 +249,10 @@ pub fn load_cached_passphrase(vault_path: &Path) -> Result<Option<Zeroizing<Stri
                 let _ = clear_linux_secret_tool(&account);
                 let _ = remove_expiry_meta(vault_path);
             }
+
+            if let Ok(Some(pw)) = load_linux_keyctl(&account) {
+                return Ok(Some(pw));
+            }
         }
     }
 
@@ -218,6 +268,7 @@ fn store_session_file(vault_path: &Path, passphrase: &str, expires_str: &str) ->
     let env = SessionEnvelope {
         payload: encoded,
         expires_at: expires_str.to_string(),
+        opt_in: true,
     };
     let bytes = Zeroizing::new(
         serde_json::to_vec(&env)
@@ -259,6 +310,16 @@ fn load_session_file(vault_path: &Path) -> Result<Option<Zeroizing<String>>> {
         }
     };
 
+    if env.payload.starts_with("dpapi:") {
+        return Ok(None);
+    }
+
+    // Reject and scrub any legacy v0.1.0 Base64 cache that wasn't explicitly opted in via --allow-file-cache.
+    if !env.opt_in {
+        let _ = remove_session_file(vault_path);
+        return Ok(None);
+    }
+
     if is_expired(&env.expires_at) {
         let _ = remove_session_file(vault_path);
         return Ok(None);
@@ -273,19 +334,63 @@ fn load_session_file(vault_path: &Path) -> Result<Option<Zeroizing<String>>> {
     Ok(Some(res))
 }
 
-fn remove_session_file(vault_path: &Path) -> Result<bool> {
-    let path = session_file_path(vault_path)?;
+fn secure_wipe_file(path: &Path) -> Result<bool> {
     if !path.exists() {
         return Ok(false);
     }
-    // Overwrite before deleting
-    if let Ok(meta) = fs::metadata(&path) {
-        let zeros = vec![0u8; meta.len().min(4096) as usize];
-        let _ = fs::write(&path, zeros);
+    if let Ok(meta) = fs::metadata(path) {
+        let zeros = vec![0u8; meta.len().min(65536) as usize];
+        let _ = fs::write(path, zeros);
     }
-    fs::remove_file(&path)
+    fs::remove_file(path)
         .map_err(|e| AppError::io("Failed removing session file", e))?;
     Ok(true)
+}
+
+fn remove_session_file(vault_path: &Path) -> Result<bool> {
+    let path = session_file_path(vault_path)?;
+    secure_wipe_file(&path)
+}
+
+/// Securely overwrite and delete legacy `~/.cache/allkey/session-*.json` files.
+/// On Windows, preserves DPAPI-encrypted session files (`payload: "dpapi:..."`).
+pub fn purge_legacy_session_files() -> Result<usize> {
+    let dir = cache_dir()?;
+    if !dir.is_dir() {
+        return Ok(0);
+    }
+    let mut removed = 0usize;
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Ok(0);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !(fname.starts_with("session-") && fname.ends_with(".json")) {
+            continue;
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(raw) = fs::read_to_string(&path) {
+                if let Ok(env) = serde_json::from_str::<SessionEnvelope>(&raw) {
+                    if env.payload.starts_with("dpapi:") {
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if matches!(secure_wipe_file(&path), Ok(true)) {
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 fn expiry_meta_path(vault_path: &Path) -> Result<PathBuf> {
@@ -327,9 +432,54 @@ fn is_expired(rfc3339: &str) -> bool {
     }
 }
 
+/// Format `/usr/bin/security -i` stdin command using hex-encoded `-X` parameter
+/// so passphrases containing quotes, backslashes, newlines, or arbitrary UTF-8 never truncate or inject commands.
+pub fn format_macos_keychain_store_cmd(account: &str, passphrase: &str) -> Zeroizing<String> {
+    let hex_pw = Zeroizing::new(hex::encode(passphrase.as_bytes()));
+    Zeroizing::new(format!(
+        "add-generic-password -U -s allkey-vault -a \"{account}\" -X {}\n",
+        &*hex_pw
+    ))
+}
+
+/// Decode `/usr/bin/security find-generic-password -w` stdout.
+/// macOS `security -w` emits raw UTF-8 + `\n` for printable ASCII secrets,
+/// and lowercase hex + `\n` when the secret contains non-printable bytes (e.g. `\n`) or non-ASCII UTF-8.
+pub fn decode_macos_keychain_output(raw: &[u8]) -> Result<Option<Zeroizing<String>>> {
+    let mut s = String::from_utf8(raw.to_vec())
+        .map_err(|_| AppError::auth("Invalid UTF-8 returned from Keychain"))?;
+    let trimmed = s.trim_end_matches(&['\r', '\n'][..]).to_string();
+    s.zeroize();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let trimmed = Zeroizing::new(trimmed);
+
+    if trimmed.len() % 2 == 0
+        && trimmed
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        if let Ok(decoded_bytes) = hex::decode(trimmed.as_bytes()) {
+            let decoded_bytes = Zeroizing::new(decoded_bytes);
+            if let Ok(decoded_str) = String::from_utf8(decoded_bytes.to_vec()) {
+                if decoded_str
+                    .bytes()
+                    .any(|b| !(0x20..=0x7e).contains(&b))
+                {
+                    return Ok(Some(Zeroizing::new(decoded_str)));
+                }
+            }
+        }
+    }
+
+    Ok(Some(trimmed))
+}
+
 #[cfg(target_os = "macos")]
 fn store_macos_keychain(account: &str, passphrase: &str) -> Result<()> {
-    // Use `security -i` over stdin so the passphrase never appears in argv/ps.
+    // Use `security -i` over stdin with `-X <hex>` so passphrase never appears in argv/ps
+    // and arbitrary special chars/newlines/quotes are handled losslessly.
     let mut child = Command::new("/usr/bin/security")
         .arg("-i")
         .stdin(Stdio::piped())
@@ -338,11 +488,8 @@ fn store_macos_keychain(account: &str, passphrase: &str) -> Result<()> {
         .spawn()
         .map_err(|e| AppError::io("Failed invoking /usr/bin/security", e))?;
 
-    let escaped = passphrase.replace('\\', "\\\\").replace('"', "\\\"");
+    let cmd = format_macos_keychain_store_cmd(account, passphrase);
     if let Some(mut stdin) = child.stdin.take() {
-        let cmd = format!(
-            "add-generic-password -U -s allkey-vault -a \"{account}\" -w \"{escaped}\"\n"
-        );
         stdin
             .write_all(cmd.as_bytes())
             .map_err(|e| AppError::io("Failed writing to security stdin", e))?;
@@ -368,14 +515,7 @@ fn load_macos_keychain(account: &str) -> Result<Option<Zeroizing<String>>> {
     if !out.status.success() {
         return Ok(None);
     }
-    let mut s = String::from_utf8(out.stdout)
-        .map_err(|_| AppError::auth("Invalid UTF-8 returned from Keychain"))?;
-    let trimmed = s.trim_end_matches(&['\r', '\n'][..]).to_string();
-    s.zeroize();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(Zeroizing::new(trimmed)))
+    decode_macos_keychain_output(&out.stdout)
 }
 
 #[cfg(target_os = "macos")]
@@ -463,6 +603,134 @@ fn clear_linux_secret_tool(account: &str) -> Result<()> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn keyctl_key_desc(account: &str) -> String {
+    format!("allkey:{account}")
+}
+
+#[cfg(target_os = "linux")]
+fn store_linux_keyctl(account: &str, passphrase: &str, ttl_secs: u64) -> Result<()> {
+    let desc = keyctl_key_desc(account);
+    let mut child = Command::new("keyctl")
+        .args(["padd", "user", &desc, "@u"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| AppError::io("keyctl not available", e))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(passphrase.as_bytes())
+            .map_err(|e| AppError::io("Failed piping passphrase to keyctl", e))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| AppError::io("Failed waiting on keyctl", e))?;
+    if !out.status.success() {
+        return Err(AppError::command("keyctl padd failed"));
+    }
+
+    let key_id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if key_id.is_empty() || !key_id.chars().all(|c| c.is_ascii_digit()) {
+        return Err(AppError::command("keyctl padd returned invalid key id"));
+    }
+
+    let timeout_str = ttl_secs.max(1).min(u32::MAX as u64).to_string();
+    let timeout_status = Command::new("keyctl")
+        .args(["timeout", &key_id, &timeout_str])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| AppError::io("Failed setting keyctl timeout", e))?;
+
+    if !timeout_status.success() {
+        // Avoid leaving an un-expiring key in kernel memory.
+        let _ = Command::new("keyctl")
+            .args(["revoke", &key_id])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = Command::new("keyctl")
+            .args(["unlink", &key_id, "@u"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        return Err(AppError::command("keyctl timeout failed"));
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn search_linux_keyctl_id(account: &str) -> Result<Option<String>> {
+    let desc = keyctl_key_desc(account);
+    let out = Command::new("keyctl")
+        .args(["search", "@u", "user", &desc])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| AppError::io("keyctl not available", e))?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let key_id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if key_id.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(key_id))
+}
+
+#[cfg(target_os = "linux")]
+fn load_linux_keyctl(account: &str) -> Result<Option<Zeroizing<String>>> {
+    let Some(key_id) = search_linux_keyctl_id(account)? else {
+        return Ok(None);
+    };
+    let out = Command::new("keyctl")
+        .args(["pipe", &key_id])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| AppError::io("keyctl pipe failed", e))?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let raw = Zeroizing::new(out.stdout);
+    let s = String::from_utf8(raw.to_vec())
+        .map_err(|_| AppError::auth("Invalid UTF-8 returned from keyctl"))?;
+    if s.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Zeroizing::new(s)))
+}
+
+#[cfg(target_os = "linux")]
+fn clear_linux_keyctl(account: &str) -> Result<bool> {
+    let Some(key_id) = search_linux_keyctl_id(account)? else {
+        return Ok(false);
+    };
+    let revoked = Command::new("keyctl")
+        .args(["revoke", &key_id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let unlinked = Command::new("keyctl")
+        .args(["unlink", &key_id, "@u"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    Ok(revoked || unlinked)
+}
+
 #[cfg(target_os = "windows")]
 fn store_windows_dpapi(vault_path: &Path, passphrase: &str, expires_str: &str) -> Result<()> {
     let dir = cache_dir()?;
@@ -499,6 +767,7 @@ fn store_windows_dpapi(vault_path: &Path, passphrase: &str, expires_str: &str) -
     let env = SessionEnvelope {
         payload: format!("dpapi:{blob}"),
         expires_at: expires_str.to_string(),
+        opt_in: true,
     };
     let bytes = serde_json::to_vec(&env)
         .map_err(|e| AppError::new("serialize_error", format!("Failed serializing session: {e}")))?;
@@ -556,4 +825,37 @@ fn load_windows_dpapi(vault_path: &Path) -> Result<Option<Zeroizing<String>>> {
         return Ok(None);
     }
     Ok(Some(res))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_macos_keychain_hex_command_and_decode() {
+        let pw = "p@ss\"with\\slash\nand中文!";
+        let cmd = format_macos_keychain_store_cmd("vault-0123456789abcdef", pw);
+        let expected_hex = hex::encode(pw.as_bytes());
+        assert_eq!(
+            &*cmd,
+            &format!(
+                "add-generic-password -U -s allkey-vault -a \"vault-0123456789abcdef\" -X {expected_hex}\n"
+            )
+        );
+        // Must not contain raw quotes/backslashes/newlines from passphrase
+        assert_eq!(cmd.lines().count(), 1);
+
+        // macOS security -w emits hex when passphrase has newline or non-ASCII
+        let decoded = decode_macos_keychain_output(format!("{expected_hex}\n").as_bytes())
+            .unwrap()
+            .unwrap();
+        assert_eq!(&*decoded, pw);
+
+        // Printable ASCII passphrase is returned verbatim by security -w
+        let ascii_pw = "deadbeef01234567";
+        let decoded_ascii = decode_macos_keychain_output(format!("{ascii_pw}\n").as_bytes())
+            .unwrap()
+            .unwrap();
+        assert_eq!(&*decoded_ascii, ascii_pw);
+    }
 }

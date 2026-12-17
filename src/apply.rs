@@ -6,10 +6,98 @@ use crate::paths::{
 use crate::vault::{EntryKind, VaultData, VaultEntry};
 use serde::Serialize;
 use std::fs;
-use std::io::Write;
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use zeroize::Zeroizing;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyAuthMode {
+    DryRun,
+    CiApproved,
+    InteractiveTtyRequired,
+}
+
+/// Returns true only when BOTH stdin and stderr are attached to a real interactive terminal.
+pub fn is_interactive_tty() -> bool {
+    io::stdin().is_terminal() && io::stderr().is_terminal()
+}
+
+/// Enforce human TTY confirmation guard on `allkey apply` so non-interactive AI agent subprocesses
+/// cannot secretly materialize decrypted credentials to disk.
+pub fn verify_apply_authorization(
+    dry_run: bool,
+    yes: bool,
+    is_tty: bool,
+    has_env_passphrase: bool,
+) -> Result<ApplyAuthMode> {
+    if dry_run {
+        return Ok(ApplyAuthMode::DryRun);
+    }
+
+    if yes {
+        if has_env_passphrase {
+            return Ok(ApplyAuthMode::CiApproved);
+        }
+        return Err(AppError::new(
+            "tty_confirmation_required",
+            "Refusing `allkey apply --yes` without `ALLKEY_PASSPHRASE`: non-interactive `--yes` is only permitted \
+             in controlled unattended CI when `ALLKEY_PASSPHRASE` is explicitly provided. \
+             Run `allkey apply` in a real interactive terminal and confirm with 'y', or preview with `--dry-run`.",
+        ));
+    }
+
+    if is_tty {
+        Ok(ApplyAuthMode::InteractiveTtyRequired)
+    } else {
+        Err(AppError::new(
+            "tty_confirmation_required",
+            "Refusing to write decrypted credentials to disk in a non-interactive environment (stdin/stderr is not a TTY). \
+             Run `allkey apply` in a real interactive terminal and confirm with 'y', preview safely with `allkey apply --dry-run`, \
+             or in controlled CI set `ALLKEY_PASSPHRASE` and pass `--yes`.",
+        ))
+    }
+}
+
+/// Prompt a real human on stderr/stdin to explicitly confirm writing plaintext credentials to disk.
+pub fn confirm_apply_interactive(preset: &str, preview: &ApplyReport) -> Result<()> {
+    let mut stderr = io::stderr();
+    writeln!(
+        stderr,
+        "WARNING: `allkey apply {preset}` will write decrypted credential(s) to disk ({} action(s)):",
+        preview.actions.len()
+    )
+    .map_err(|e| AppError::io("Failed writing confirmation prompt", e))?;
+    for act in &preview.actions {
+        let perm = act
+            .mode
+            .as_deref()
+            .map(|m| format!(" (mode {m})"))
+            .unwrap_or_default();
+        writeln!(stderr, "  - [{}] {} -> {}{}", act.preset, act.action, act.target, perm)
+            .map_err(|e| AppError::io("Failed writing confirmation prompt", e))?;
+    }
+    write!(stderr, "Proceed with writing credentials to disk? [y/N]: ")
+        .map_err(|e| AppError::io("Failed writing confirmation prompt", e))?;
+    stderr
+        .flush()
+        .map_err(|e| AppError::io("Failed flushing confirmation prompt", e))?;
+
+    let mut line = String::new();
+    io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| AppError::io("Failed reading confirmation from terminal", e))?;
+
+    if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        Ok(())
+    } else {
+        Err(AppError::new(
+            "aborted",
+            "Apply cancelled: human confirmation was not granted.",
+        ))
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ApplyAction {
@@ -728,3 +816,45 @@ fn skip_external_cmds() -> bool {
 
 #[allow(dead_code)]
 fn _unused_pathbuf(_: PathBuf) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_verify_apply_authorization_matrix() {
+        // Dry-run is always allowed regardless of TTY / env / --yes
+        assert_eq!(
+            verify_apply_authorization(true, false, false, false).unwrap(),
+            ApplyAuthMode::DryRun
+        );
+        assert_eq!(
+            verify_apply_authorization(true, true, false, false).unwrap(),
+            ApplyAuthMode::DryRun
+        );
+
+        // Non-TTY without --yes MUST fail with tty_confirmation_required (even if ALLKEY_PASSPHRASE is set)
+        let err = verify_apply_authorization(false, false, false, false).unwrap_err();
+        assert_eq!(err.code, "tty_confirmation_required");
+        let err = verify_apply_authorization(false, false, false, true).unwrap_err();
+        assert_eq!(err.code, "tty_confirmation_required");
+
+        // --yes without ALLKEY_PASSPHRASE MUST fail (even on TTY)
+        let err = verify_apply_authorization(false, true, false, false).unwrap_err();
+        assert_eq!(err.code, "tty_confirmation_required");
+        let err = verify_apply_authorization(false, true, true, false).unwrap_err();
+        assert_eq!(err.code, "tty_confirmation_required");
+
+        // Controlled CI: --yes WITH ALLKEY_PASSPHRASE is approved
+        assert_eq!(
+            verify_apply_authorization(false, true, false, true).unwrap(),
+            ApplyAuthMode::CiApproved
+        );
+
+        // Real human TTY without --yes requires interactive confirmation
+        assert_eq!(
+            verify_apply_authorization(false, false, true, false).unwrap(),
+            ApplyAuthMode::InteractiveTtyRequired
+        );
+    }
+}
