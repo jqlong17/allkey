@@ -1,0 +1,12 @@
+pub mod apply;
+pub mod cli;
+pub mod error;
+pub mod import;
+pub mod mcp;
+pub mod paths;
+pub mod presets;
+pub mod run;
+pub mod scan;
+pub mod session;
+pub mod sync;
+pub mod vault;

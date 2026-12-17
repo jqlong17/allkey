@@ -1,0 +1,31 @@
+[package]
+name = "allkey"
+version = "0.1.0"
+edition = "2021"
+description = "One-Stop AI-Blind Secret, VPN & Dev Credential CLI for macOS, Linux, and Windows"
+license = "MIT"
+repository = "https://github.com/jqlong17/allkey"
+keywords = ["cli", "secrets", "age", "ai-agent", "mcp"]
+categories = ["command-line-utilities", "cryptography"]
+
+[dependencies]
+age = "0.11"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+dirs = "6.0"
+hex = "0.4"
+rpassword = "7.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+zeroize = { version = "1.8", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3.15"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
