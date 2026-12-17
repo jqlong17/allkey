@@ -864,6 +864,8 @@ function envVar(k) {
   } catch (e) { return ""; }
 }
 var folderFilter = envVar("ALLKEY_NOTES_FOLDER");
+var idFilter = envVar("ALLKEY_NOTES_ID");
+var titleFilter = envVar("ALLKEY_NOTES_TITLE").trim().toLowerCase();
 var app = Application("Notes");
 var accounts = app.accounts();
 var out = [];
@@ -881,27 +883,45 @@ for (var a = 0; a < accounts.length; a++) {
     if (folderFilter && fname.toLowerCase() !== folderFilter.toLowerCase()) {
       continue;
     }
-    var ids = [], names = [], mods = [], locked = [], bodies = [];
+    var ids = [], names = [], mods = [], locked = [];
     try {
       ids = folder.notes.id();
       names = folder.notes.name();
       mods = folder.notes.modificationDate();
       locked = folder.notes.passwordProtected();
-      bodies = folder.notes.body();
     } catch (e) { continue; }
+    var bodies = null;
+    if (!idFilter && !titleFilter) {
+      try { bodies = folder.notes.body(); } catch (e) { bodies = null; }
+    }
+    var noteRefs = null;
     for (var i = 0; i < ids.length; i++) {
       if (locked[i]) continue;
       var nid = String(ids[i] || "");
       if (!nid || seen[nid]) continue;
+      var ntitle = String(names[i] || "");
+      if (idFilter && nid !== idFilter) continue;
+      if (titleFilter && ntitle.trim().toLowerCase().indexOf(titleFilter) === -1) continue;
       seen[nid] = true;
+      var bodyHtml = "";
+      if (bodies) {
+        bodyHtml = String(bodies[i] || "");
+      } else {
+        if (noteRefs === null) {
+          try { noteRefs = folder.notes(); } catch (e) { noteRefs = []; }
+        }
+        if (noteRefs[i]) {
+          try { bodyHtml = String(noteRefs[i].body() || ""); } catch (e) { bodyHtml = ""; }
+        }
+      }
       var modStr = "";
       try { modStr = mods[i] ? new Date(mods[i]).toISOString() : ""; } catch (e) {}
       out.push({
         id: nid,
-        title: String(names[i] || ""),
+        title: ntitle,
         folder: fname,
         modified_at: modStr,
-        body_html: String(bodies[i] || "")
+        body_html: bodyHtml
       });
     }
   }
@@ -910,7 +930,11 @@ JSON.stringify(out);
 "#;
 
 #[cfg(target_os = "macos")]
-fn fetch_macos_notes(folder: Option<&str>) -> Result<Vec<RawNoteRecord>> {
+fn fetch_macos_notes(
+    folder: Option<&str>,
+    id_filter: Option<&str>,
+    title_filter: Option<&str>,
+) -> Result<Vec<RawNoteRecord>> {
     use std::process::{Command, Stdio};
 
     let mut cmd = Command::new("/usr/bin/osascript");
@@ -923,6 +947,16 @@ fn fetch_macos_notes(folder: Option<&str>) -> Result<Vec<RawNoteRecord>> {
         cmd.env("ALLKEY_NOTES_FOLDER", f);
     } else {
         cmd.env_remove("ALLKEY_NOTES_FOLDER");
+    }
+    if let Some(id) = id_filter {
+        cmd.env("ALLKEY_NOTES_ID", id);
+    } else {
+        cmd.env_remove("ALLKEY_NOTES_ID");
+    }
+    if let Some(t) = title_filter {
+        cmd.env("ALLKEY_NOTES_TITLE", t);
+    } else {
+        cmd.env_remove("ALLKEY_NOTES_TITLE");
     }
 
     let mut child = cmd.spawn().map_err(|e| {
@@ -1046,7 +1080,12 @@ fn collect_dir_notes(
     Ok(())
 }
 
-fn fetch_all_notes(folder: Option<&str>, dir: Option<&Path>) -> Result<Vec<RawNoteRecord>> {
+fn fetch_all_notes(
+    folder: Option<&str>,
+    dir: Option<&Path>,
+    id_filter: Option<&str>,
+    title_filter: Option<&str>,
+) -> Result<Vec<RawNoteRecord>> {
     if let Some(d) = dir {
         return fetch_notes_from_dir(d, folder);
     }
@@ -1070,12 +1109,12 @@ fn fetch_all_notes(folder: Option<&str>, dir: Option<&Path>) -> Result<Vec<RawNo
 
     #[cfg(target_os = "macos")]
     {
-        fetch_macos_notes(folder)
+        fetch_macos_notes(folder, id_filter, title_filter)
     }
 
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = folder;
+        let _ = (folder, id_filter, title_filter);
         Err(AppError::new(
             "unsupported_os",
             "Native Apple Notes listing via `osascript` is only available on macOS. \
@@ -1087,7 +1126,7 @@ fn fetch_all_notes(folder: Option<&str>, dir: Option<&Path>) -> Result<Vec<RawNo
 
 /// List unlocked notes metadata + suspected secret candidate counts. Strictly ZERO plaintext body!
 pub fn list_notes(folder: Option<&str>, dir: Option<&Path>) -> Result<Vec<NoteListItem>> {
-    let records = fetch_all_notes(folder, dir)?;
+    let records = fetch_all_notes(folder, dir, None, None)?;
     let mut items = Vec::with_capacity(records.len());
     for rec in &records {
         let plain = Zeroizing::new(normalize_note_content(&rec.body_html));
@@ -1160,7 +1199,12 @@ fn load_note_for_mask(source: &NoteMaskSource) -> Result<LoadedNote> {
         ));
     }
 
-    let records = fetch_all_notes(source.folder.as_deref(), source.dir.as_deref())?;
+    let records = fetch_all_notes(
+        source.folder.as_deref(),
+        source.dir.as_deref(),
+        source.id.as_deref(),
+        source.title.as_deref(),
+    )?;
     let selected = if let Some(target_id) = source.id.as_deref() {
         records
             .into_iter()
