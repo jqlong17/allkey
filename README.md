@@ -212,6 +212,39 @@ allkey apply all
 
 ---
 
+## 让你的 AI 自动学会用 `allkey`（Skill + MCP 一键接入）
+
+只需两步，你的 AI 助手就会自动遵守「绝不向你索要明文密码」铁律——缺钥匙时先查目录、干活时用 `allkey run` 盲用、整理苹果备忘录时自动走三步盲搬家：
+
+### 第 1 步：一键安装开源 [`SKILL.md`](./SKILL.md)
+
+按你正在使用的 AI 工具，复制对应的一行命令即可完成安装：
+
+```bash
+# Antigravity（全局生效）
+mkdir -p ~/.gemini/config/skills/allkey && curl -fsSL https://raw.githubusercontent.com/jqlong17/allkey/main/SKILL.md -o ~/.gemini/config/skills/allkey/SKILL.md
+
+# Claude Code（全局生效）
+mkdir -p ~/.claude/skills/allkey && curl -fsSL https://raw.githubusercontent.com/jqlong17/allkey/main/SKILL.md -o ~/.claude/skills/allkey/SKILL.md
+
+# Codex（全局生效）
+mkdir -p ~/.codex/skills/allkey && curl -fsSL https://raw.githubusercontent.com/jqlong17/allkey/main/SKILL.md -o ~/.codex/skills/allkey/SKILL.md
+```
+
+### 第 2 步：在 MCP 配置里填入 5 行 JSON
+
+将下面这段加入 Antigravity / Claude Code / Codex / Cursor 的 MCP 配置文件，即可开放 6 个零明文工具（`allkey_list`、`allkey_scan`、`allkey_presets`、`allkey_notes_list`、`allkey_notes_mask`、`allkey_notes_commit`）：
+
+```json
+{
+  "mcpServers": {
+    "allkey": { "command": "allkey", "args": ["mcp"] }
+  }
+}
+```
+
+---
+
 ## 安全机制、诚实边界（Threat Model）与开发者参考
 
 前面的内容帮你快速用起来；如果你是注重底层安全的开发者，下面完整列出 `allkey` 的密码学实现、AI 盲用防泄漏细节、MCP 接入方式、应急恢复方案与诚实的安全边界。

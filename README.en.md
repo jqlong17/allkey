@@ -212,6 +212,39 @@ allkey apply all
 
 ---
 
+## Teach Your AI to Use `allkey` Automatically (1-Click Skill + MCP Setup)
+
+In two quick steps, your AI assistant will automatically follow the zero-plaintext rule—checking your vault catalog first instead of asking for raw keys, running commands blindly via `allkey run`, and migrating Apple Notes in 3 blind steps:
+
+### Step 1: Install the Open-Source [`SKILL.md`](./SKILL.md)
+
+Run the one-liner for your AI coding tool:
+
+```bash
+# Antigravity (global)
+mkdir -p ~/.gemini/config/skills/allkey && curl -fsSL https://raw.githubusercontent.com/jqlong17/allkey/main/SKILL.md -o ~/.gemini/config/skills/allkey/SKILL.md
+
+# Claude Code (global)
+mkdir -p ~/.claude/skills/allkey && curl -fsSL https://raw.githubusercontent.com/jqlong17/allkey/main/SKILL.md -o ~/.claude/skills/allkey/SKILL.md
+
+# Codex (global)
+mkdir -p ~/.codex/skills/allkey && curl -fsSL https://raw.githubusercontent.com/jqlong17/allkey/main/SKILL.md -o ~/.codex/skills/allkey/SKILL.md
+```
+
+### Step 2: Add 5 Lines of JSON to Your MCP Config
+
+Add this snippet to your Antigravity, Claude Code, Codex, or Cursor MCP config to expose the 6 zero-plaintext tools (`allkey_list`, `allkey_scan`, `allkey_presets`, `allkey_notes_list`, `allkey_notes_mask`, `allkey_notes_commit`):
+
+```json
+{
+  "mcpServers": {
+    "allkey": { "command": "allkey", "args": ["mcp"] }
+  }
+}
+```
+
+---
+
 ## Security Architecture, Threat Model & Developer Reference
 
 Everything above gets you up and running in plain English. For security-minded developers, here are the cryptographic internals, anti-exfiltration mechanisms, MCP integration, emergency recovery, and honest threat model.

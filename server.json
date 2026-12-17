@@ -1,0 +1,67 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.jqlong17/allkey",
+  "title": "allkey",
+  "description": "AI-blind age-encrypted secret manager & zero-plaintext Apple Notes migration MCP server.",
+  "version": "0.4.1",
+  "websiteUrl": "https://github.com/jqlong17/allkey",
+  "repository": {
+    "url": "https://github.com/jqlong17/allkey",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "cargo",
+      "registryBaseUrl": "https://crates.io",
+      "identifier": "allkey",
+      "version": "0.4.1",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp",
+          "description": "Start the zero-plaintext stdio JSON-RPC 2.0 MCP server"
+        }
+      ]
+    }
+  ],
+  "_meta": {
+    "io.modelcontextprotocol.registry/publisher-provided": {
+      "protocolVersion": "2024-11-05",
+      "transport": "stdio",
+      "command": "allkey",
+      "args": [
+        "mcp"
+      ],
+      "zeroPlaintext": true,
+      "tools": [
+        {
+          "name": "allkey_list",
+          "description": "List vault entry metadata (name, kind, preset, note, updated_at). Never returns secret values or file contents."
+        },
+        {
+          "name": "allkey_scan",
+          "description": "Zero-leak local credential inventory. Reports discovered credential categories and paths without reading or exposing secret contents."
+        },
+        {
+          "name": "allkey_presets",
+          "description": "List built-in AI-era credential presets and their standard key templates."
+        },
+        {
+          "name": "allkey_notes_list",
+          "description": "List unlocked Apple Notes (macOS) or local notes directory metadata with suspected secret candidate counts. Strictly zero plaintext body output."
+        },
+        {
+          "name": "allkey_notes_mask",
+          "description": "Locally extract and mask suspected secrets from a note into __SECRET_N__ placeholders in a 15-minute age-encrypted session. Returns only the masked skeleton."
+        },
+        {
+          "name": "allkey_notes_commit",
+          "description": "Decrypt the local mask session in memory, restore each mapped __SECRET_N__ placeholder into vault.age (with cloud Auto-Sync), and wipe the temporary session file."
+        }
+      ]
+    }
+  }
+}

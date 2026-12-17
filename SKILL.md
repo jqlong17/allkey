@@ -1,0 +1,138 @@
+---
+name: allkey
+description: AI-blind secret, API key, SSH, VPN, and dev credential manager (CLI & MCP). Use whenever a task needs API keys, cloud tokens, deployment credentials, new-machine environment setup, or migrating plaintext secrets from Apple Notes or local notes—without ever asking the user to paste plaintext secrets or passwords into chat.
+---
+
+# `allkey` — AI-Blind Secret & Credential Workflow
+
+`allkey` stores API keys, cloud tokens, SSH keys, WireGuard configs, proxy subscriptions, and Apple `.p8` files in a single standard `age`-encrypted vault (`vault.age`). It is built so AI agents can **use** credentials and **organize** messy notes while **never seeing a single character of plaintext**.
+
+## Hard Rules (Always Enforce)
+
+1. **Never ask the user to paste plaintext API keys, tokens, private keys, or their master passphrase into chat.**
+2. **Never print, echo, `cat`, Base64-encode, Hex-encode, or exfiltrate secret values** inside `allkey run` or any shell command.
+3. **Never write raw secrets into repository files, logs, or unencrypted `.env` files.**
+4. **Never attempt to bypass interactive terminal confirmation** when restoring local config files (`allkey apply`).
+
+---
+
+## 1. Check Available Credentials First (Zero Plaintext)
+
+Whenever a task requires an API key, cloud token, or deployment credential, inspect vault metadata first instead of asking the user:
+
+- **Via MCP (preferred if connected)**: call `allkey_list` (optionally with `preset`), `allkey_presets`, or `allkey_scan`.
+- **Via CLI**:
+  ```bash
+  allkey list --json
+  allkey list --preset cloudflare --json
+  allkey presets --json
+  allkey scan --json
+  ```
+
+### If the vault is locked or a key is missing
+
+- **Vault locked**: ask the user to run `allkey unlock` in their own local terminal (never ask for their master passphrase in chat).
+- **Key missing**: ask the user to store it directly in their own terminal using hidden input:
+  ```bash
+  allkey set <KEY_NAME> --preset <preset> --note "<short description>"
+  # Or for multi-line private keys / config files:
+  allkey set-file <ENTRY_NAME> --file <path> --target "<restore_path>" --preset <preset>
+  ```
+  Once they confirm it is stored, re-run `allkey list --json` / `allkey_list` and continue.
+
+---
+
+## 2. Blind Command Execution (`allkey run`)
+
+Execute commands that need credentials by injecting secrets strictly in memory via `allkey run`. `allkey` passes the selected entries as environment variables to the child process and scrubs `stdout`/`stderr` in real time (plaintext, Base64, URL-encoded, and Hex variants become `[REDACTED:<NAME>]`).
+
+```bash
+# Inject specific keys by name
+allkey run -k CLOUDFLARE_API_TOKEN -k CLOUDFLARE_ACCOUNT_ID -- npx wrangler deploy
+
+# Inject all keys in a preset (proxy, vpn, ssh, ai, github, cloudflare, email, pkg, apple-dev)
+allkey run --preset ai -- python scripts/evaluate.py
+
+# Combine multiple keys or presets
+allkey run -k GITHUB_TOKEN --preset pkg -- npm publish
+```
+
+> Run only trusted tools/scripts under `allkey run`. Do not run `env`, `printenv`, `echo $SECRET`, or inspection commands on injected secrets.
+
+---
+
+## 3. Three-Step Blind Notes Migration (Apple Notes / Local Notes)
+
+When the user wants to organize or migrate plaintext keys from Apple Notes (macOS) or a local notes directory/file/clipboard into `allkey`, **never read raw note files directly**. Always use the 3-step blind workflow:
+
+### Step 1 — List candidate notes (titles & candidate counts only)
+
+- **MCP**: `allkey_notes_list` (optional `folder` or `dir`)
+- **CLI**:
+  ```bash
+  allkey notes list --json
+  # Cross-platform local directory alternative:
+  allkey notes list --dir /path/to/notes --json
+  ```
+
+### Step 2 — Mask real secrets locally into `__SECRET_N__`
+
+- **MCP**: `allkey_notes_mask` (`title`, `id`, `folder`, `dir`, `file`, or `clipboard: true`)
+- **CLI**:
+  ```bash
+  allkey notes mask --title "keys" --json
+  # Other supported sources: --id <ID> | --file <path> | --clipboard | --stdin
+  ```
+
+This extracts real secrets locally in `< 2ms`, encrypts them into a 15-minute `age` session file, and returns only a masked skeleton containing `__SECRET_1__`, `__SECRET_2__`, ... while preserving human context and normal URLs.
+
+### Step 3 — Classify and commit locally
+
+Read the masked skeleton, infer clean semantic `UPPER_SNAKE_CASE` names, appropriate presets (`ai`, `cloudflare`, `github`, `email`, `vpn`, `proxy`, `ssh`, `pkg`, `apple-dev`, `custom`), and concise human notes (never include secret values). Omit non-secret placeholders to skip them.
+
+- **MCP**: `allkey_notes_commit` with `session_id` and `mapping`
+- **CLI**:
+  ```bash
+  allkey notes commit --session <session_id> --mapping '[
+    {"placeholder":"__SECRET_1__","name":"APP_DEEPSEEK_API_KEY","preset":"ai","note":"DeepSeek API key for app"},
+    {"placeholder":"__SECRET_2__","name":"BLOG_CLOUDFLARE_API_TOKEN","preset":"cloudflare","note":"Cloudflare deploy token"}
+  ]' --json
+  ```
+
+`allkey` re-hydrates the real secrets locally in memory, encrypts them into `vault.age` (triggering cloud Auto-Sync if configured), and securely deletes the temporary session file.
+
+---
+
+## 4. New Machine Environment Setup (`allkey cloud` + `allkey apply`)
+
+When helping a user bootstrap a new macOS, Linux, or Windows machine:
+
+1. Guide them to pull their encrypted vault and unlock it in their own terminal:
+   ```bash
+   allkey cloud icloud    # or: allkey cloud github / webdav / dir
+   allkey unlock
+   ```
+2. Preview what will be restored safely (read-only):
+   ```bash
+   allkey apply all --dry-run --json
+   ```
+3. **Guide the user to run `allkey apply` in their own interactive terminal**:
+   ```bash
+   allkey apply all
+   # Or a single preset:
+   allkey apply ssh
+   ```
+   `allkey apply` intentionally enforces real-TTY human confirmation (`y`) and creates `.bak` backups with strict Unix permissions (`0600` / `0700`) so background agents can never silently dump secrets to disk.
+
+---
+
+## Available Zero-Plaintext MCP Tools (`allkey mcp`)
+
+| Tool | Purpose (Strictly 0 Plaintext Output) |
+| --- | --- |
+| `allkey_list` | List vault entry metadata (`name`, `kind`, `preset`, `note`, `updated_at`) |
+| `allkey_scan` | Inventory local credential paths and permissions without reading file contents |
+| `allkey_presets` | Query the 8 built-in presets and standard environment variable templates |
+| `allkey_notes_list` | List unlocked Apple Notes or local directory metadata with candidate secret counts |
+| `allkey_notes_mask` | Locally replace secrets with `__SECRET_N__` placeholders in a 15-min encrypted session |
+| `allkey_notes_commit` | Re-hydrate mapped placeholders locally into `vault.age` and wipe the temp session |
