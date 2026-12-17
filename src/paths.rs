@@ -5,9 +5,52 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudConfig {
+    /// Cloud sync provider: "icloud" | "github" | "webdav" | "dir"
+    pub provider: String,
+    /// Automatically push encrypted vault.age after local writes (`set`, `set-file`, `import`, `paste`, `rm`)
+    #[serde(default = "default_true")]
+    pub auto_sync: bool,
+    /// Target path (for icloud/dir) or local git clone path (for github)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// GitHub repository slug `<owner>/<name>`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// Sanitized remote git URL (never stores credentials)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
+    /// WebDAV full URL pointing to encrypted vault.age
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webdav_url: Option<String>,
+    /// WebDAV username (password is NEVER stored in config.json)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webdav_user: Option<String>,
+    /// Storage backend where the WebDAV app password is kept
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webdav_cred_backend: Option<String>,
+    /// RFC3339 timestamp of the last successful sync
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_at: Option<String>,
+    /// SHA-256 hex digest of the last synced vault.age ciphertext
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_sha256: Option<String>,
+    /// Direction of the last sync ("pushed" | "pulled" | "up_to_date" | "direct")
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_direction: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct AllkeyConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<CloudConfig>,
 }
 
 /// Resolve effective home directory, honoring `ALLKEY_HOME` for safe isolated testing.

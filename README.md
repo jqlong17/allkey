@@ -18,6 +18,30 @@
 
 ---
 
+## 还在用苹果备忘录明文记 API Key？10 秒加密搬家 + 多端云同步（`v0.3.0` 新增）
+
+以前很多人把 OpenAI / DeepSeek / 硅基流动 / Cloudflare / GitHub / Resend 的明文 Key 混排记在一条苹果备忘录里——既怕泄露，换电脑又得一个个手动复制。现在只需 **3 行命令**：
+
+```bash
+# 1) 在苹果备忘录里 Cmd+A / Cmd+C 复制整篇笔记，然后纯本地离线一键智能解析 + 脱敏确认入库（成功后自动清空剪贴板！）
+allkey paste --clipboard
+
+# 2) 开启零知识端到端加密云同步（云端只存 age 密文单文件，改完自动无感上云 Auto-Sync）：
+allkey cloud icloud                                                                # macOS 原生 iCloud Drive
+# 或跨 Mac/Win/Linux 零配置（自动建私有仓 <owner>/allkey-vault）：allkey cloud github
+# 或国内免翻墙（坚果云 / Nextcloud / Alist / 群晖）：
+#   allkey cloud webdav --url https://dav.jianguoyun.com/dav/allkey/vault.age --user you@example.com
+# 或同步盘目录（OneDrive / Dropbox / Syncthing）：allkey cloud dir ~/OneDrive/allkey
+
+# 3) 换新电脑拉回加密盒，输 1 次主密码即可解锁全部钥匙：
+allkey cloud pull && allkey unlock
+```
+
+- **100% 纯本地离线解析（绝不联网、绝不调外部 LLM）**：精准识别 `KEY=VALUE`、`export KEY="VALUE"`、中英文混排冒号/空格（如 `deepseek key：sk-...`、`cloudflare部署 cfut_...`、`resend发信=re_...`）、以及「上一行写中文备注（如 `公司 DeepSeek` / `# 硅基流动`），下一行直接贴 Token」的常见排版；同类多把钥匙自动编号（`OPENAI_API_KEY`、`OPENAI_API_KEY_2`）并保留原始中文备注。
+- **零知识端到端加密 + Auto-Sync**：每次执行 `set` / `set-file` / `import` / `paste` / `rm` 修改完本地 `vault.age` 后自动静默推送密文上云；断网或离线时仅打印温和提示，绝不回滚或损坏本地保存。
+
+---
+
 ## 为什么做 `allkey`？
 
 在 AI Coding 时代，几乎每个开发者都在同时面对三个反复发生的痛点：
@@ -156,7 +180,9 @@ allkey apply all
 | `allkey scan [--json]` | **零泄漏盘点**本机 8 大类凭据位置与权限状态，绝不读取内容 |
 | `allkey set <NAME> [--preset <p>] [--note "<说明>"] [--stdin] [--json]` | 终端隐藏输入或 `--stdin` 录入键值密钥（禁止明文命令行参数） |
 | `allkey set-file <NAME> --file <path> [--target <path>] [--preset <p>] [--mode <octal>] [--json]` | 加密收纳多行配置文件 / 私钥（内部 base64 封装） |
-| `allkey import <ssh\|github\|npm\|pypi\|wireguard\|apple-dev\|proxy> [--file <path>] [--json]` | 一键导入本机已有配置进入密文库 |
+| `allkey import <ssh\|github\|npm\|pypi\|wireguard\|apple-dev\|proxy\|notes> [--file <path>] [--clipboard] [--dry-run] [--yes] [--json]` | 一键导入本机已有配置，或纯离线智能解析苹果备忘录明文批量加密入库 |
+| `allkey paste [--clipboard] [--clear-clipboard] [--stdin] [--file <path>] [--dry-run] [--yes] [--json]` | `allkey import notes` 顶层快捷命令：整篇苹果备忘录脱敏预览、一键入库并自动清空剪贴板 |
+| `allkey cloud <icloud\|github\|webdav\|dir\|push\|pull\|status\|off> [--json]` | **零知识加密云同步 + Auto-Sync**：一键绑定 iCloud Drive / 私有 GitHub 仓 / 坚果云等 WebDAV / 同步盘目录，改完自动上云 |
 | `allkey list [--preset <p>] [--json]` | **AI 安全目录**：只输出名称、类型、Preset、备注与更新时间，零明文 |
 | `allkey presets [--json]` | 查看内置 8 大场景预设及标准变量名模板 |
 | `allkey rm <NAME> [--json]` | 从密钥盒删除条目 |

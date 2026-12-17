@@ -2,9 +2,18 @@ use crate::apply::{
     apply_presets, confirm_apply_interactive, is_interactive_tty, verify_apply_authorization,
     ApplyAuthMode,
 };
+use crate::cloud::{
+    cloud_off, cloud_pull, cloud_push, cloud_status, maybe_auto_sync, setup_dir, setup_github,
+    setup_icloud, setup_webdav, AutoSyncOutcome, CloudActionReport,
+};
 use crate::error::{AppError, Result};
 use crate::import::import_target;
 use crate::mcp::run_mcp_stdio;
+use crate::notes::{
+    apply_parsed_notes_to_vault, clear_clipboard, confirm_notes_import_interactive,
+    parse_notes_text, print_masked_preview_table, read_clipboard_text, read_notes_from_file,
+    read_notes_from_stdin, read_notes_interactive_tty,
+};
 use crate::paths::{
     expand_tilde_path, load_config, resolve_vault_path, save_config, AllkeyConfig,
 };
@@ -23,8 +32,8 @@ use crate::vault::{
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use std::fs;
-use std::io::{self, Read};
-use std::path::PathBuf;
+use std::io::{self, IsTerminal, Read};
+use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 #[derive(Debug, Parser)]
@@ -127,13 +136,58 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Import existing local credentials into the encrypted vault
+    /// Import existing local credentials or plaintext notes into the encrypted vault
     Import {
-        /// Target preset to import: ssh, github, npm, pypi, wireguard, apple-dev, proxy
+        /// Target to import: ssh, github, npm, pypi, wireguard, apple-dev, proxy, notes
         target: String,
         /// Optional explicit file path to import
         #[arg(long, value_name = "PATH")]
         file: Option<PathBuf>,
+        /// Read plaintext notes directly from OS clipboard (for `import notes`)
+        #[arg(long)]
+        clipboard: bool,
+        /// Clear OS clipboard after successful notes import
+        #[arg(long)]
+        clear_clipboard: bool,
+        /// Keep clipboard contents when using --clipboard
+        #[arg(long)]
+        no_clear_clipboard: bool,
+        /// Read plaintext notes from stdin (for `import notes`)
+        #[arg(long)]
+        stdin: bool,
+        /// Preview parsed secrets (masked) without writing to vault (for `import notes`)
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip interactive confirmation prompt (for `import notes`)
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Shortcut for `allkey import notes` — offline smart migration from Apple Notes / clipboard
+    Paste {
+        /// Read plaintext notes directly from OS clipboard (recommended; auto-clears clipboard on success)
+        #[arg(long)]
+        clipboard: bool,
+        /// Clear OS clipboard after successful import
+        #[arg(long)]
+        clear_clipboard: bool,
+        /// Keep clipboard contents when using --clipboard
+        #[arg(long)]
+        no_clear_clipboard: bool,
+        /// Read plaintext notes from stdin
+        #[arg(long)]
+        stdin: bool,
+        /// Read plaintext notes from an exported text/markdown file
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+        /// Preview masked secrets without writing to vault
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip interactive confirmation prompt and write immediately
+        #[arg(long, short = 'y')]
+        yes: bool,
         /// Output structured JSON
         #[arg(long)]
         json: bool,
@@ -200,6 +254,11 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Zero-knowledge end-to-end encrypted cloud sync (iCloud / private GitHub / WebDAV / folder) with Auto-Sync
+    Cloud {
+        #[command(subcommand)]
+        action: CloudCommand,
+    },
     /// Safely bidirectional-sync the encrypted vault.age file (keeps .bak before overwriting)
     Sync {
         /// Sync with a local folder (Syncthing / iCloud Drive / Dropbox)
@@ -217,6 +276,84 @@ pub enum Commands {
     },
     /// Start native MCP (Model Context Protocol) stdio JSON-RPC 2.0 server (metadata-only, zero plaintext)
     Mcp,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CloudCommand {
+    /// Enable native macOS iCloud Drive sync (migrates vault.age and updates ~/.allkey/config.json)
+    Icloud {
+        /// Disable automatic push after local edits
+        #[arg(long)]
+        no_auto_sync: bool,
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Bind a private GitHub repository (<owner>/allkey-vault by default, strictly --private)
+    Github {
+        /// Private GitHub repository slug <owner>/<name> (default: <you>/allkey-vault)
+        #[arg(long, value_name = "OWNER/NAME")]
+        repo: Option<String>,
+        /// Disable automatic push after local edits
+        #[arg(long)]
+        no_auto_sync: bool,
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sync encrypted vault.age over WebDAV (Jianguoyun / Nextcloud / Alist / Synology)
+    Webdav {
+        /// WebDAV URL (e.g. https://dav.jianguoyun.com/dav/allkey/vault.age)
+        #[arg(long, value_name = "URL")]
+        url: String,
+        /// WebDAV username / account email
+        #[arg(long, value_name = "USER")]
+        user: String,
+        /// Read WebDAV app password from stdin instead of hidden terminal prompt
+        #[arg(long)]
+        stdin_pass: bool,
+        /// Disable automatic push after local edits
+        #[arg(long)]
+        no_auto_sync: bool,
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Bind a local cloud-synced folder (OneDrive / Dropbox / Syncthing)
+    Dir {
+        /// Folder path where encrypted vault.age is stored
+        path: PathBuf,
+        /// Disable automatic push after local edits
+        #[arg(long)]
+        no_auto_sync: bool,
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Push local encrypted vault.age to the configured cloud backend
+    Push {
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pull remote encrypted vault.age from the configured cloud backend (keeps .bak backup)
+    Pull {
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show configured cloud backend and sync status
+    Status {
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Disable cloud sync and clear stored WebDAV credentials (keeps vault.age intact)
+    Off {
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 pub fn execute(cli: Cli) -> Result<i32> {
@@ -268,6 +405,8 @@ pub fn execute(cli: Cli) -> Result<i32> {
                 }
             }
 
+            let cloud_sync = maybe_auto_sync(&vault_path);
+
             if as_json {
                 let mut payload = json!({
                     "status": "initialized",
@@ -284,6 +423,9 @@ pub fn execute(cli: Cli) -> Result<i32> {
                 if let Some(warn) = &unlock_warning {
                     payload["unlock_warning"] = json!(warn);
                 }
+                if let Some(cs) = &cloud_sync {
+                    payload["cloud_sync"] = json!(cs);
+                }
                 println!("{}", serde_json::to_string_pretty(&payload).unwrap());
             } else {
                 println!("Initialized age-encrypted vault at {}", vault_path.display());
@@ -293,7 +435,7 @@ pub fn execute(cli: Cli) -> Result<i32> {
                         unlock_backend.as_deref().unwrap_or("keyring"),
                         unlock_expires.as_deref().unwrap_or("session")
                     );
-                    println!("Next steps: run `allkey scan` to discover existing credentials or `allkey set <NAME>`.");
+                    println!("Next steps: run `allkey scan` to discover existing credentials or `allkey paste --clipboard`.");
                 } else if no_unlock {
                     println!("Auto-unlock skipped (--no-unlock). Run `allkey unlock` when ready.");
                 } else {
@@ -301,6 +443,9 @@ pub fn execute(cli: Cli) -> Result<i32> {
                         eprintln!("Note: automatic unlock skipped — {warn}");
                     }
                     println!("Next steps: run `allkey scan` to discover existing credentials or `allkey unlock`.");
+                }
+                if let Some(cs) = &cloud_sync {
+                    print_auto_sync_outcome(cs);
                 }
             }
             Ok(0)
@@ -432,22 +577,26 @@ pub fn execute(cli: Cli) -> Result<i32> {
             let summary = entry.summary(&name);
             vault.entries.insert(name.clone(), entry);
             save_vault(&vault_path, &mut vault, &passphrase)?;
+            let cloud_sync = maybe_auto_sync(&vault_path);
 
             if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "status": "saved",
-                        "entry": summary
-                    }))
-                    .unwrap()
-                );
+                let mut payload = json!({
+                    "status": "saved",
+                    "entry": summary
+                });
+                if let Some(cs) = &cloud_sync {
+                    payload["cloud_sync"] = json!(cs);
+                }
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
             } else {
                 println!(
                     "Saved KV secret '{}' (preset: {})",
                     name,
                     preset_resolved.as_deref().unwrap_or("custom")
                 );
+                if let Some(cs) = &cloud_sync {
+                    print_auto_sync_outcome(cs);
+                }
             }
             Ok(0)
         }
@@ -506,16 +655,17 @@ pub fn execute(cli: Cli) -> Result<i32> {
             let summary = entry.summary(&name);
             vault.entries.insert(name.clone(), entry);
             save_vault(&vault_path, &mut vault, &passphrase)?;
+            let cloud_sync = maybe_auto_sync(&vault_path);
 
             if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "status": "saved",
-                        "entry": summary
-                    }))
-                    .unwrap()
-                );
+                let mut payload = json!({
+                    "status": "saved",
+                    "entry": summary
+                });
+                if let Some(cs) = &cloud_sync {
+                    payload["cloud_sync"] = json!(cs);
+                }
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
             } else {
                 println!(
                     "Saved encrypted file '{}' from {} (preset: {})",
@@ -523,6 +673,9 @@ pub fn execute(cli: Cli) -> Result<i32> {
                     src.display(),
                     preset_resolved.as_deref().unwrap_or("custom")
                 );
+                if let Some(cs) = &cloud_sync {
+                    print_auto_sync_outcome(cs);
+                }
             }
             Ok(0)
         }
@@ -530,15 +683,43 @@ pub fn execute(cli: Cli) -> Result<i32> {
         Commands::Import {
             target,
             file,
+            clipboard,
+            clear_clipboard: explicit_clear,
+            no_clear_clipboard,
+            stdin,
+            dry_run,
+            yes,
             json: as_json,
         } => {
+            if matches!(target.to_ascii_lowercase().as_str(), "notes" | "note") {
+                return execute_notes_import(
+                    &vault_path,
+                    clipboard,
+                    explicit_clear,
+                    no_clear_clipboard,
+                    stdin,
+                    file.as_deref(),
+                    dry_run,
+                    yes,
+                    as_json,
+                );
+            }
+
             let passphrase = resolve_passphrase(&vault_path, true)?;
             let mut vault = load_vault(&vault_path, &passphrase)?;
             let report = import_target(&mut vault, &target, file.as_deref())?;
             save_vault(&vault_path, &mut vault, &passphrase)?;
+            let cloud_sync = maybe_auto_sync(&vault_path);
 
             if as_json {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                let mut payload = json!({
+                    "preset": report.preset,
+                    "imported": report.imported
+                });
+                if let Some(cs) = &cloud_sync {
+                    payload["cloud_sync"] = json!(cs);
+                }
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
             } else {
                 println!(
                     "Imported {} item(s) into preset '{}':",
@@ -551,9 +732,33 @@ pub fn execute(cli: Cli) -> Result<i32> {
                         item.entry_name, item.kind, item.source
                     );
                 }
+                if let Some(cs) = &cloud_sync {
+                    print_auto_sync_outcome(cs);
+                }
             }
             Ok(0)
         }
+
+        Commands::Paste {
+            clipboard,
+            clear_clipboard: explicit_clear,
+            no_clear_clipboard,
+            stdin,
+            file,
+            dry_run,
+            yes,
+            json: as_json,
+        } => execute_notes_import(
+            &vault_path,
+            clipboard,
+            explicit_clear,
+            no_clear_clipboard,
+            stdin,
+            file.as_deref(),
+            dry_run,
+            yes,
+            as_json,
+        ),
 
         Commands::List {
             preset,
@@ -626,17 +831,21 @@ pub fn execute(cli: Cli) -> Result<i32> {
                 )));
             }
             save_vault(&vault_path, &mut vault, &passphrase)?;
+            let cloud_sync = maybe_auto_sync(&vault_path);
             if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "status": "removed",
-                        "name": name
-                    }))
-                    .unwrap()
-                );
+                let mut payload = json!({
+                    "status": "removed",
+                    "name": name
+                });
+                if let Some(cs) = &cloud_sync {
+                    payload["cloud_sync"] = json!(cs);
+                }
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
             } else {
                 println!("Removed entry '{name}' from vault.");
+                if let Some(cs) = &cloud_sync {
+                    print_auto_sync_outcome(cs);
+                }
             }
             Ok(0)
         }
@@ -757,6 +966,8 @@ pub fn execute(cli: Cli) -> Result<i32> {
             Ok(0)
         }
 
+        Commands::Cloud { action } => execute_cloud(&vault_path, action),
+
         Commands::Sync {
             dir,
             git,
@@ -811,4 +1022,356 @@ fn resolve_preset_arg(explicit: Option<&str>, entry_name: &str) -> Result<Option
         )));
     }
     Ok(infer_preset_for_key(entry_name).map(|s| s.to_string()))
+}
+
+fn print_auto_sync_outcome(cs: &AutoSyncOutcome) {
+    if cs.status == "warning" {
+        eprintln!(
+            "Warning [cloud:{}]: {}",
+            cs.provider,
+            cs.message
+                .as_deref()
+                .unwrap_or("Auto-sync failed; local vault saved safely. Run `allkey cloud push` later.")
+        );
+    } else {
+        println!("Cloud auto-sync [{}]: {}", cs.provider, cs.status);
+    }
+}
+
+fn print_cloud_report(report: &CloudActionReport) {
+    let sha_short = report
+        .sha256
+        .as_deref()
+        .map(|s| format!(" (sha256: {}...)", &s[..s.len().min(12)]))
+        .unwrap_or_default();
+    println!(
+        "Cloud [{}] {}: {} <-> {}{}",
+        report.provider, report.direction, report.local_path, report.remote, sha_short
+    );
+    println!("  Auto-sync: {}", if report.auto_sync { "enabled" } else { "disabled" });
+    if let Some(cb) = &report.cred_backend {
+        println!("  Credentials stored via: {cb}");
+    }
+    if let Some(bak) = &report.backup {
+        println!("  Backup preserved at: {bak}");
+    }
+    if let Some(note) = &report.note {
+        println!("  Note: {note}");
+    }
+}
+
+fn execute_cloud(vault_path: &Path, action: CloudCommand) -> Result<i32> {
+    match action {
+        CloudCommand::Icloud {
+            no_auto_sync,
+            json: as_json,
+        } => {
+            let report = setup_icloud(vault_path, !no_auto_sync)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                print_cloud_report(&report);
+            }
+            Ok(0)
+        }
+        CloudCommand::Github {
+            repo,
+            no_auto_sync,
+            json: as_json,
+        } => {
+            let report = setup_github(vault_path, repo.as_deref(), !no_auto_sync)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                print_cloud_report(&report);
+            }
+            Ok(0)
+        }
+        CloudCommand::Webdav {
+            url,
+            user,
+            stdin_pass,
+            no_auto_sync,
+            json: as_json,
+        } => {
+            let password: Zeroizing<String> = if stdin_pass {
+                let mut buf = String::new();
+                io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|e| AppError::io("Failed reading WebDAV password from stdin", e))?;
+                Zeroizing::new(buf.trim_end_matches(&['\r', '\n'][..]).to_string())
+            } else if let Ok(env_pw) = std::env::var("ALLKEY_WEBDAV_PASSWORD") {
+                if !env_pw.is_empty() {
+                    Zeroizing::new(env_pw)
+                } else {
+                    crate::session::prompt_passphrase("WebDAV app password: ")?
+                }
+            } else {
+                crate::session::prompt_passphrase("WebDAV app password: ")?
+            };
+
+            let report = setup_webdav(vault_path, &url, &user, &password, !no_auto_sync)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                print_cloud_report(&report);
+            }
+            Ok(0)
+        }
+        CloudCommand::Dir {
+            path,
+            no_auto_sync,
+            json: as_json,
+        } => {
+            let report = setup_dir(vault_path, &path, !no_auto_sync)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                print_cloud_report(&report);
+            }
+            Ok(0)
+        }
+        CloudCommand::Push { json: as_json } => {
+            let report = cloud_push(vault_path)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                print_cloud_report(&report);
+            }
+            Ok(0)
+        }
+        CloudCommand::Pull { json: as_json } => {
+            let report = cloud_pull(vault_path)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                print_cloud_report(&report);
+            }
+            Ok(0)
+        }
+        CloudCommand::Status { json: as_json } => {
+            let status = cloud_status(vault_path)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&status).unwrap());
+            } else if !status.enabled {
+                println!("Cloud sync: disabled");
+                println!("  Local vault: {} (exists: {})", status.local_vault, status.local_exists);
+                println!("  Enable with: `allkey cloud icloud`, `allkey cloud github`, `allkey cloud webdav`, or `allkey cloud dir <PATH>`");
+            } else {
+                println!(
+                    "Cloud sync: enabled ({})",
+                    status.provider.as_deref().unwrap_or("unknown")
+                );
+                println!("  Auto-sync:   {}", status.auto_sync);
+                if let Some(t) = &status.target {
+                    println!("  Target:      {t}");
+                }
+                if let Some(u) = &status.webdav_user {
+                    println!(
+                        "  WebDAV user: {u} (credentials: {})",
+                        status.webdav_cred_backend.as_deref().unwrap_or("stored")
+                    );
+                }
+                println!("  Local vault: {} (exists: {})", status.local_vault, status.local_exists);
+                if let Some(last) = &status.last_synced_at {
+                    println!(
+                        "  Last synced: {} ({})",
+                        last,
+                        status.last_direction.as_deref().unwrap_or("synced")
+                    );
+                }
+                println!("  In sync:     {}", status.in_sync);
+            }
+            Ok(0)
+        }
+        CloudCommand::Off { json: as_json } => {
+            let prev = cloud_off()?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "status": "disabled",
+                        "previous_provider": prev,
+                        "note": "Local vault.age and remote encrypted copies were NOT deleted."
+                    }))
+                    .unwrap()
+                );
+            } else if let Some(p) = prev {
+                println!("Cloud sync disabled (was: {p}). Local vault.age was NOT deleted.");
+            } else {
+                println!("Cloud sync was already disabled.");
+            }
+            Ok(0)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_notes_import(
+    vault_path: &Path,
+    clipboard: bool,
+    explicit_clear_clipboard: bool,
+    no_clear_clipboard: bool,
+    stdin_flag: bool,
+    file_opt: Option<&Path>,
+    dry_run: bool,
+    yes: bool,
+    as_json: bool,
+) -> Result<i32> {
+    let (source_label, raw_text) = if clipboard {
+        ("clipboard".to_string(), read_clipboard_text()?)
+    } else if let Some(file_path) = file_opt {
+        let expanded = expand_tilde_path(file_path)?;
+        if !expanded.is_file() {
+            return Err(AppError::not_found(format!(
+                "Notes file not found: {}",
+                expanded.display()
+            )));
+        }
+        (
+            format!("file:{}", expanded.display()),
+            read_notes_from_file(&expanded)?,
+        )
+    } else if stdin_flag || !io::stdin().is_terminal() {
+        ("stdin".to_string(), read_notes_from_stdin()?)
+    } else {
+        ("tty".to_string(), read_notes_interactive_tty()?)
+    };
+
+    if raw_text.trim().is_empty() {
+        return Err(AppError::invalid_input(format!(
+            "No text received from {source_label}."
+        )));
+    }
+
+    // For dry-run, load existing vault if unlocked (for collision awareness), but allow preview even before `init`.
+    if dry_run {
+        let existing_vault = if vault_path.is_file() {
+            resolve_passphrase(vault_path, false)
+                .ok()
+                .and_then(|pw| load_vault(vault_path, &pw).ok())
+        } else {
+            None
+        };
+        let parsed = parse_notes_text(&raw_text, existing_vault.as_ref());
+        let masked: Vec<_> = parsed.iter().map(|p| p.to_masked()).collect();
+
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "status": "dry_run",
+                    "source": source_label,
+                    "count": masked.len(),
+                    "zero_plaintext": true,
+                    "items": masked
+                }))
+                .unwrap()
+            );
+        } else if masked.is_empty() {
+            println!("No recognizable API keys or credentials found in {source_label} (0 matches).");
+        } else {
+            println!(
+                "Dry-run preview (100% offline, zero plaintext shown) — {} secret(s) detected from {}:",
+                masked.len(),
+                source_label
+            );
+            print_masked_preview_table(&masked);
+            println!("\nRun without `--dry-run` (or with `--yes`) to encrypt and save into vault.age.");
+        }
+        return Ok(0);
+    }
+
+    let passphrase = resolve_passphrase(vault_path, true)?;
+    let mut vault = load_vault(vault_path, &passphrase)?;
+    let parsed = parse_notes_text(&raw_text, Some(&vault));
+
+    if parsed.is_empty() {
+        return Err(AppError::not_found(format!(
+            "No recognizable API keys or credentials detected in {source_label}."
+        )));
+    }
+
+    let masked: Vec<_> = parsed.iter().map(|p| p.to_masked()).collect();
+
+    if !as_json {
+        println!(
+            "Detected {} secret(s) offline from {} (masked preview):",
+            masked.len(),
+            source_label
+        );
+        print_masked_preview_table(&masked);
+    }
+
+    if !yes {
+        let confirmed = confirm_notes_import_interactive(parsed.len())?;
+        if !confirmed {
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "status": "aborted",
+                        "source": source_label,
+                        "count": masked.len(),
+                        "zero_plaintext": true,
+                        "items": masked
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!("Import cancelled. Vault was not modified.");
+            }
+            return Ok(0);
+        }
+    }
+
+    apply_parsed_notes_to_vault(&mut vault, &parsed);
+    save_vault(vault_path, &mut vault, &passphrase)?;
+    let cloud_sync = maybe_auto_sync(vault_path);
+
+    let should_clear = (clipboard && !no_clear_clipboard) || explicit_clear_clipboard;
+    let mut clipboard_cleared = false;
+    let mut clipboard_warning: Option<String> = None;
+    if should_clear {
+        match clear_clipboard() {
+            Ok(()) => clipboard_cleared = true,
+            Err(e) => clipboard_warning = Some(e.message),
+        }
+    }
+
+    if as_json {
+        let mut payload = json!({
+            "status": "imported",
+            "source": source_label,
+            "count": masked.len(),
+            "zero_plaintext": true,
+            "clipboard_cleared": clipboard_cleared,
+            "items": masked,
+            "reminder": "Delete plaintext API keys from your original Apple Note / text file now."
+        });
+        if let Some(w) = &clipboard_warning {
+            payload["clipboard_warning"] = json!(w);
+        }
+        if let Some(cs) = &cloud_sync {
+            payload["cloud_sync"] = json!(cs);
+        }
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+    } else {
+        println!(
+            "\nEncrypted and saved {} secret(s) into {}",
+            masked.len(),
+            vault_path.display()
+        );
+        if clipboard_cleared {
+            println!("System clipboard cleared automatically.");
+        } else if let Some(w) = &clipboard_warning {
+            eprintln!("Warning: could not clear clipboard automatically ({w}).");
+        }
+        if let Some(cs) = &cloud_sync {
+            print_auto_sync_outcome(cs);
+        }
+        println!("Reminder: Delete the plaintext keys from your original Apple Note now!");
+    }
+
+    Ok(0)
 }

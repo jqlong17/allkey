@@ -1,8 +1,10 @@
 pub mod apply;
 pub mod cli;
+pub mod cloud;
 pub mod error;
 pub mod import;
 pub mod mcp;
+pub mod notes;
 pub mod paths;
 pub mod presets;
 pub mod run;

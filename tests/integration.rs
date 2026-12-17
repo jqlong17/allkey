@@ -1129,3 +1129,620 @@ fn test_v010_vault_backward_compatibility() {
     assert!(stdout.contains("[REDACTED:LEGACY_TOKEN]"));
     assert!(!stdout.contains("FAKE_V010_SECRET_VALUE_ABC"));
 }
+
+fn synthetic_key(prefix: &str, body: &str) -> String {
+    format!("{prefix}{body}")
+}
+
+#[test]
+fn test_v030_paste_and_import_notes_apple_notes_e2e() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let pass = "notes-v030-master-passphrase";
+
+    // Init vault
+    let out = allkey_bin()
+        .env("ALLKEY_HOME", &home)
+        .env("ALLKEY_PASSPHRASE", pass)
+        .env("ALLKEY_DISABLE_KEYRING", "1")
+        .args(["init", "--no-unlock", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    // Build realistic messy Apple Notes content with 10+ mixed formats (safe synthetic test tokens)
+    let k_openai_1 = synthetic_key("sk-proj-", "FAKE_OpenAI_Main_2026_11aa");
+    let k_openai_2 = synthetic_key("sk-proj-", "FAKE_OpenAI_Work_2026_22bb");
+    let k_deepseek_1 = synthetic_key("sk-", "FAKE_DeepSeek_Home_2026_33cc");
+    let k_deepseek_2 = synthetic_key("sk-", "FAKE_DeepSeek_Corp_2026_44dd");
+    let k_silicon = synthetic_key("sk-", "FAKE_SiliconFlow_2026_55ee");
+    let k_cf = synthetic_key("cfut_", "FAKE_Cloudflare_2026_66ff");
+    let k_gh = synthetic_key("ghp_", "FAKE_GitHub_Demo_2026_77gg");
+    let k_resend = synthetic_key("re_", "FAKE_Resend_Demo_2026_88hh");
+    let k_gemini = synthetic_key("AIzaSy", "FAKE_Gemini_Demo_2026_99ii00");
+    let k_anthropic = synthetic_key("sk-ant-", "FAKE_Claude_Demo_2026_00jj");
+    let k_npm = synthetic_key("npm_", "FAKE_Npm_Publish_2026_12kk");
+
+    let apple_note = format!(
+        "\
+我的 API 密钥备忘录（搬家前）
+---
+openai: {k_openai_1}
+export OPENAI_API_KEY=\"{k_openai_2}\" # 团队 OpenAI 备用
+
+deepseek key：{k_deepseek_1}
+
+公司 DeepSeek
+{k_deepseek_2}
+
+# 硅基流动
+{k_silicon}
+
+cloudflare部署 {k_cf}
+github token: {k_gh}
+resend发信={k_resend}
+gemini {k_gemini}
+anthropic {k_anthropic}
+NPM_TOKEN={k_npm}
+
+普通备忘：下周二记得买咖啡豆，别把这行当成密钥。
+"
+    );
+
+    let all_secrets = [
+        &k_openai_1,
+        &k_openai_2,
+        &k_deepseek_1,
+        &k_deepseek_2,
+        &k_silicon,
+        &k_cf,
+        &k_gh,
+        &k_resend,
+        &k_gemini,
+        &k_anthropic,
+        &k_npm,
+    ];
+
+    // Simulate OS clipboard via test hook file
+    let clipboard_file = tmp.path().join("clipboard.txt");
+    fs::write(&clipboard_file, &apple_note).unwrap();
+
+    // 1. Dry-run preview via `allkey paste --clipboard --dry-run --json`
+    let dry = allkey_bin()
+        .env("ALLKEY_HOME", &home)
+        .env("ALLKEY_PASSPHRASE", pass)
+        .env("ALLKEY_TEST_CLIPBOARD_FILE", &clipboard_file)
+        .args(["paste", "--clipboard", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(dry.status.success(), "dry-run failed: {}", String::from_utf8_lossy(&dry.stderr));
+    let dry_stdout = String::from_utf8_lossy(&dry.stdout);
+    let dry_stderr = String::from_utf8_lossy(&dry.stderr);
+    for secret in all_secrets {
+        assert!(!dry_stdout.contains(secret.as_str()), "dry-run stdout leaked secret!");
+        assert!(!dry_stderr.contains(secret.as_str()), "dry-run stderr leaked secret!");
+    }
+    let dry_json: Value = serde_json::from_str(&dry_stdout).unwrap();
+    assert_eq!(dry_json["status"], "dry_run");
+    assert_eq!(dry_json["zero_plaintext"], true);
+    assert_eq!(dry_json["count"], 11);
+    // Dry-run must NOT clear clipboard
+    assert!(!fs::read_to_string(&clipboard_file).unwrap().is_empty());
+
+    // 2. Real import via `allkey paste --clipboard --yes --json` (must auto-clear clipboard!)
+    let imp = allkey_bin()
+        .env("ALLKEY_HOME", &home)
+        .env("ALLKEY_PASSPHRASE", pass)
+        .env("ALLKEY_TEST_CLIPBOARD_FILE", &clipboard_file)
+        .args(["paste", "--clipboard", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(imp.status.success(), "paste import failed: {}", String::from_utf8_lossy(&imp.stderr));
+    let imp_stdout = String::from_utf8_lossy(&imp.stdout);
+    for secret in all_secrets {
+        assert!(!imp_stdout.contains(secret.as_str()), "paste --json leaked secret!");
+    }
+    let imp_json: Value = serde_json::from_str(&imp_stdout).unwrap();
+    assert_eq!(imp_json["status"], "imported");
+    assert_eq!(imp_json["count"], 11);
+    assert_eq!(imp_json["clipboard_cleared"], true);
+    assert_eq!(fs::read_to_string(&clipboard_file).unwrap(), "", "clipboard must be cleared after import");
+
+    // 3. Decrypt vault.age and verify exact names, presets, values, and Chinese context notes
+    let vault_bytes = fs::read(home.join(".allkey/vault.age")).unwrap();
+    let vault = decrypt_vault(&vault_bytes, pass).unwrap();
+    assert_eq!(vault.entries.len(), 11);
+    assert_eq!(vault.entries["OPENAI_API_KEY"].value.as_deref(), Some(k_openai_1.as_str()));
+    assert_eq!(vault.entries["OPENAI_API_KEY"].preset.as_deref(), Some("ai"));
+    assert_eq!(vault.entries["OPENAI_API_KEY_2"].value.as_deref(), Some(k_openai_2.as_str()));
+    assert_eq!(vault.entries["DEEPSEEK_API_KEY"].value.as_deref(), Some(k_deepseek_1.as_str()));
+    assert_eq!(vault.entries["DEEPSEEK_API_KEY_2"].value.as_deref(), Some(k_deepseek_2.as_str()));
+    assert!(vault.entries["DEEPSEEK_API_KEY_2"].note.as_deref().unwrap().contains("公司 DeepSeek"));
+    assert_eq!(vault.entries["SILICONFLOW_API_KEY"].value.as_deref(), Some(k_silicon.as_str()));
+    assert!(vault.entries["SILICONFLOW_API_KEY"].note.as_deref().unwrap().contains("硅基流动"));
+    assert_eq!(vault.entries["CLOUDFLARE_API_TOKEN"].value.as_deref(), Some(k_cf.as_str()));
+    assert_eq!(vault.entries["CLOUDFLARE_API_TOKEN"].preset.as_deref(), Some("cloudflare"));
+    assert_eq!(vault.entries["GITHUB_TOKEN"].value.as_deref(), Some(k_gh.as_str()));
+    assert_eq!(vault.entries["GITHUB_TOKEN"].preset.as_deref(), Some("github"));
+    assert_eq!(vault.entries["RESEND_API_KEY"].value.as_deref(), Some(k_resend.as_str()));
+    assert_eq!(vault.entries["RESEND_API_KEY"].preset.as_deref(), Some("email"));
+    assert_eq!(vault.entries["GEMINI_API_KEY"].value.as_deref(), Some(k_gemini.as_str()));
+    assert_eq!(vault.entries["ANTHROPIC_API_KEY"].value.as_deref(), Some(k_anthropic.as_str()));
+    assert_eq!(vault.entries["NPM_TOKEN"].value.as_deref(), Some(k_npm.as_str()));
+    assert_eq!(vault.entries["NPM_TOKEN"].preset.as_deref(), Some("pkg"));
+
+    // 4. Test `allkey import notes --file` adding a 3rd OpenAI key (must auto-number to OPENAI_API_KEY_3!)
+    let k_openai_3 = synthetic_key("sk-proj-", "FAKE_OpenAI_Third_2026_33zz");
+    let extra_file = tmp.path().join("more-notes.txt");
+    fs::write(&extra_file, format!("个人备用 OpenAI:\n{k_openai_3}\n")).unwrap();
+
+    let out = allkey_bin()
+        .env("ALLKEY_HOME", &home)
+        .env("ALLKEY_PASSPHRASE", pass)
+        .args(["import", "notes", "--file", extra_file.to_str().unwrap(), "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "import notes --file failed: {}", String::from_utf8_lossy(&out.stderr));
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["items"][0]["name"], "OPENAI_API_KEY_3");
+    assert_eq!(j["items"][0]["preset"], "ai");
+}
+
+#[test]
+fn test_v030_cloud_dir_icloud_github_and_autosync() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_a = tmp.path().join("home-a");
+    let home_b = tmp.path().join("home-b");
+    let cloud_dir = tmp.path().join("onedrive-allkey");
+    let icloud_root = tmp.path().join("mock-icloud");
+    let bare_repo = tmp.path().join("allkey-vault.git");
+    fs::create_dir_all(&home_a).unwrap();
+    fs::create_dir_all(&home_b).unwrap();
+    fs::create_dir_all(&icloud_root).unwrap();
+
+    let pass = "cloud-v030-master-pass";
+
+    // Init Machine A
+    let out = allkey_bin()
+        .env("ALLKEY_HOME", &home_a)
+        .env("ALLKEY_PASSPHRASE", pass)
+        .env("ALLKEY_DISABLE_KEYRING", "1")
+        .args(["init", "--no-unlock", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    // 1. Bind `cloud dir` -> initial push + Auto-Sync on `set` and `rm`
+    let out = allkey_bin()
+        .env("ALLKEY_HOME", &home_a)
+        .args(["cloud", "dir", cloud_dir.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "cloud dir failed: {}", String::from_utf8_lossy(&out.stderr));
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["provider"], "dir");
+    assert_eq!(j["direction"], "pushed");
+    assert_eq!(j["auto_sync"], true);
+    assert!(cloud_dir.join("vault.age").is_file());
+
+    // `set` must Auto-Sync automatically!
+    let mut child = allkey_bin()
+        .env("ALLKEY_HOME", &home_a)
+        .env("ALLKEY_PASSPHRASE", pass)
+        .args(["set", "CLOUD_TEST_KEY", "--preset", "ai", "--stdin", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(b"FAKE_CLOUD_SYNC_VAL_123").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let set_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(set_json["cloud_sync"]["provider"], "dir");
+    assert_eq!(set_json["cloud_sync"]["status"], "pushed");
+
+    // Verify synced folder vault.age actually contains CLOUD_TEST_KEY
+    let synced_vault = decrypt_vault(&fs::read(cloud_dir.join("vault.age")).unwrap(), pass).unwrap();
+    assert_eq!(
+        synced_vault.entries["CLOUD_TEST_KEY"].value.as_deref(),
+        Some("FAKE_CLOUD_SYNC_VAL_123")
+    );
+
+    // `cloud status --json`
+    let out = allkey_bin()
+        .env("ALLKEY_HOME", &home_a)
+        .args(["cloud", "status", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let st: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(st["enabled"], true);
+    assert_eq!(st["provider"], "dir");
+    assert_eq!(st["in_sync"], true);
+
+    // 2. Test `cloud github` with a real local bare Git repository (via ALLKEY_CLOUD_GIT_REMOTE)
+    let git_init = Command::new("git")
+        .args(["init", "--bare"])
+        .arg(&bare_repo)
+        .output()
+        .expect("git init --bare");
+    assert!(git_init.status.success());
+
+    let out = allkey_bin()
+        .env("ALLKEY_HOME", &home_a)
+        .env("ALLKEY_CLOUD_GIT_REMOTE", bare_repo.to_str().unwrap())
+        .args(["cloud", "github", "--repo", "demo/allkey-vault", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "cloud github A failed: {}", String::from_utf8_lossy(&out.stderr));
+    let gh_a: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(gh_a["provider"], "github");
+    assert_eq!(gh_a["direction"], "pushed");
+    assert!(home_a.join(".allkey/cloud-git/vault.age").is_file());
+
+    // Machine B (brand new machine with NO local vault.age) runs `cloud github` -> auto-pulls vault!
+    let out = allkey_bin()
+        .env("ALLKEY_HOME", &home_b)
+        .env("ALLKEY_CLOUD_GIT_REMOTE", bare_repo.to_str().unwrap())
+        .args(["cloud", "github", "--repo", "demo/allkey-vault", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "cloud github B failed: {}", String::from_utf8_lossy(&out.stderr));
+    let gh_b: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(gh_b["direction"], "pulled");
+    assert!(home_b.join(".allkey/vault.age").is_file());
+
+    // Machine B unlocks & lists keys pulled from GitHub
+    let out = allkey_bin()
+        .env("ALLKEY_HOME", &home_b)
+        .env("ALLKEY_PASSPHRASE", pass)
+        .args(["list", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let list_b: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(list_b["count"], 1);
+    assert_eq!(list_b["entries"][0]["name"], "CLOUD_TEST_KEY");
+
+    // Machine B adds a second key -> Auto-Sync pushes to Git; Machine A pulls with `.bak` preserved!
+    let mut child = allkey_bin()
+        .env("ALLKEY_HOME", &home_b)
+        .env("ALLKEY_PASSPHRASE", pass)
+        .args(["set", "SECOND_MACHINE_KEY", "--preset", "ai", "--stdin", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(b"FAKE_FROM_MACHINE_B_456").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let set_b: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(set_b["cloud_sync"]["status"], "pushed");
+
+    let out = allkey_bin()
+        .env("ALLKEY_HOME", &home_a)
+        .args(["cloud", "pull", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "cloud pull A failed: {}", String::from_utf8_lossy(&out.stderr));
+    let pull_a: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(pull_a["direction"], "pulled");
+    assert!(pull_a["backup"].is_string(), "cloud pull must keep .bak backup before overwriting");
+
+    // 3. Test `cloud icloud` migration + config.json update
+    let out = allkey_bin()
+        .env("ALLKEY_HOME", &home_a)
+        .env("ALLKEY_ICLOUD_ROOT", icloud_root.to_str().unwrap())
+        .args(["cloud", "icloud", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "cloud icloud failed: {}", String::from_utf8_lossy(&out.stderr));
+    let ic_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(ic_json["provider"], "icloud");
+    let expected_icloud_vault = icloud_root.join("allkey/vault.age");
+    assert!(expected_icloud_vault.is_file());
+    let cfg_raw = fs::read_to_string(home_a.join(".allkey/config.json")).unwrap();
+    assert!(cfg_raw.contains("vault.age"));
+
+    // 4. `cloud off`
+    let out = allkey_bin()
+        .env("ALLKEY_HOME", &home_a)
+        .args(["cloud", "off", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let off_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(off_json["status"], "disabled");
+    assert_eq!(off_json["previous_provider"], "icloud");
+    assert!(expected_icloud_vault.is_file(), "cloud off must never delete vault.age");
+}
+
+#[test]
+fn test_v030_cloud_webdav_mkcol_put_get_autosync_and_offline_resilience() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    };
+
+    #[derive(Default)]
+    struct DavState {
+        mkcol_paths: Vec<String>,
+        files: BTreeMap<String, Vec<u8>>,
+        put_count: usize,
+        get_count: usize,
+    }
+
+    let dav_user = "demo@example.com";
+    let dav_pass = "FAKE_WEBDAV_APP_PASS_2026_999";
+    let expected_auth = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{dav_user}:{dav_pass}"))
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock webdav");
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+
+    let state = Arc::new(Mutex::new(DavState::default()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let state_srv = Arc::clone(&state);
+    let stop_srv = Arc::clone(&stop);
+    let auth_srv = expected_auth.clone();
+
+    let server_thread = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).is_err() || req_line.is_empty() {
+                        continue;
+                    }
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let path = parts.next().unwrap_or("/").to_string();
+
+                    let mut content_len: usize = 0;
+                    let mut auth_header = String::new();
+                    let mut expect_100 = false;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).is_err() || line == "\r\n" || line == "\n" || line.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            let kl = k.trim().to_ascii_lowercase();
+                            let vt = v.trim();
+                            if kl == "content-length" {
+                                content_len = vt.parse().unwrap_or(0);
+                            } else if kl == "authorization" {
+                                auth_header = vt.to_string();
+                            } else if kl == "expect" && vt.to_ascii_lowercase().contains("100-continue") {
+                                expect_100 = true;
+                            }
+                        }
+                    }
+
+                    if expect_100 {
+                        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                        let _ = stream.flush();
+                    }
+
+                    let mut body = vec![0u8; content_len];
+                    if content_len > 0 {
+                        let _ = reader.read_exact(&mut body);
+                    }
+
+                    if auth_header != auth_srv {
+                        let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        continue;
+                    }
+
+                    let mut st = state_srv.lock().unwrap();
+                    match method.as_str() {
+                        "MKCOL" => {
+                            let already = st.mkcol_paths.contains(&path);
+                            if !already {
+                                st.mkcol_paths.push(path);
+                                let _ = stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            } else {
+                                let _ = stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            }
+                        }
+                        "PUT" => {
+                            st.put_count += 1;
+                            st.files.insert(path, body);
+                            let _ = stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                        "GET" => {
+                            st.get_count += 1;
+                            if let Some(data) = st.files.get(&path) {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    data.len()
+                                );
+                                let _ = stream.write_all(hdr.as_bytes());
+                                let _ = stream.write_all(data);
+                            } else {
+                                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            }
+                        }
+                        "HEAD" => {
+                            if st.files.contains_key(&path) {
+                                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            } else {
+                                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            }
+                        }
+                        _ => {
+                            let _ = stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home_a = tmp.path().join("home-dav-a");
+    let home_b = tmp.path().join("home-dav-b");
+    fs::create_dir_all(&home_a).unwrap();
+    fs::create_dir_all(&home_b).unwrap();
+    let pass = "webdav-v030-master-pass";
+    let dav_url = format!("http://127.0.0.1:{port}/dav/allkey/vault.age");
+
+    // 1. Init Machine A
+    let out = allkey_bin()
+        .env("ALLKEY_HOME", &home_a)
+        .env("ALLKEY_PASSPHRASE", pass)
+        .env("ALLKEY_DISABLE_KEYRING", "1")
+        .args(["init", "--no-unlock", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    // 2. Configure WebDAV via --stdin-pass -> MKCOL + PUT encrypted vault.age
+    let mut child = allkey_bin()
+        .env("ALLKEY_HOME", &home_a)
+        .env("ALLKEY_DISABLE_KEYRING", "1")
+        .args([
+            "cloud",
+            "webdav",
+            "--url",
+            &dav_url,
+            "--user",
+            dav_user,
+            "--stdin-pass",
+            "--json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(dav_pass.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "cloud webdav failed: {}", String::from_utf8_lossy(&out.stderr));
+    let dav_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(dav_json["provider"], "webdav");
+    assert_eq!(dav_json["direction"], "pushed");
+
+    // CRITICAL: config.json MUST NOT contain the WebDAV password!
+    let cfg_raw = fs::read_to_string(home_a.join(".allkey/config.json")).unwrap();
+    assert!(!cfg_raw.contains(dav_pass), "config.json MUST NEVER store plaintext WebDAV password!");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let cred_path = home_a.join(".allkey/cloud-webdav.cred");
+        assert!(cred_path.is_file());
+        assert_eq!(fs::metadata(&cred_path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    // 3. `set` triggers Auto-Sync PUT of age ciphertext
+    let mut child = allkey_bin()
+        .env("ALLKEY_HOME", &home_a)
+        .env("ALLKEY_PASSPHRASE", pass)
+        .env("ALLKEY_DISABLE_KEYRING", "1")
+        .args(["set", "WEBDAV_SECRET", "--preset", "ai", "--stdin", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(b"FAKE_WEBDAV_KEY_7890").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let set_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(set_json["cloud_sync"]["provider"], "webdav");
+    assert_eq!(set_json["cloud_sync"]["status"], "pushed");
+
+    {
+        let st = state.lock().unwrap();
+        assert!(st.mkcol_paths.iter().any(|p| p == "/dav/allkey/"));
+        assert!(st.put_count >= 2);
+        let remote_blob = st.files.get("/dav/allkey/vault.age").unwrap();
+        assert!(remote_blob.starts_with(b"age-encryption.org/v1\n"));
+        assert!(!String::from_utf8_lossy(remote_blob).contains("FAKE_WEBDAV_KEY_7890"));
+    }
+
+    // 4. Machine B (fresh machine) runs `cloud webdav` -> GET pulls encrypted vault.age!
+    let mut child = allkey_bin()
+        .env("ALLKEY_HOME", &home_b)
+        .env("ALLKEY_DISABLE_KEYRING", "1")
+        .args([
+            "cloud",
+            "webdav",
+            "--url",
+            &dav_url,
+            "--user",
+            dav_user,
+            "--stdin-pass",
+            "--json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(dav_pass.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "cloud webdav pull B failed: {}", String::from_utf8_lossy(&out.stderr));
+    let pull_b: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(pull_b["direction"], "pulled");
+
+    let list_b = allkey_bin()
+        .env("ALLKEY_HOME", &home_b)
+        .env("ALLKEY_PASSPHRASE", pass)
+        .args(["list", "--json"])
+        .output()
+        .unwrap();
+    assert!(list_b.status.success());
+    let list_b_json: Value = serde_json::from_slice(&list_b.stdout).unwrap();
+    assert_eq!(list_b_json["count"], 1);
+    assert_eq!(list_b_json["entries"][0]["name"], "WEBDAV_SECRET");
+
+    // 5. Offline resilience: shut down mock WebDAV server -> local `set` MUST STILL SUCCEED with warning!
+    stop.store(true, Ordering::Relaxed);
+    let _ = server_thread.join();
+
+    let mut child = allkey_bin()
+        .env("ALLKEY_HOME", &home_a)
+        .env("ALLKEY_PASSPHRASE", pass)
+        .env("ALLKEY_DISABLE_KEYRING", "1")
+        .args(["set", "OFFLINE_SAFE_KEY", "--preset", "ai", "--stdin", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(b"FAKE_OFFLINE_VALUE_999").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "offline set must NOT fail when cloud is unreachable!");
+    let off_set: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(off_set["status"], "saved");
+    assert_eq!(off_set["cloud_sync"]["status"], "warning");
+
+    // Verify local vault.age safely retained OFFLINE_SAFE_KEY
+    let local_vault = decrypt_vault(&fs::read(home_a.join(".allkey/vault.age")).unwrap(), pass).unwrap();
+    assert_eq!(
+        local_vault.entries["OFFLINE_SAFE_KEY"].value.as_deref(),
+        Some("FAKE_OFFLINE_VALUE_999")
+    );
+
+    // 6. `cloud off` wipes WebDAV credential file cleanly
+    let out = allkey_bin()
+        .env("ALLKEY_HOME", &home_a)
+        .args(["cloud", "off", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(!home_a.join(".allkey/cloud-webdav.cred").exists());
+}

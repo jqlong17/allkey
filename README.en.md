@@ -18,6 +18,30 @@
 
 ---
 
+## Still Storing Plaintext API Keys in Apple Notes? Migrate & Cloud-Sync in 10 Seconds (`v0.3.0`)
+
+Copy your messy plaintext scratchpad from Apple Notes (`Cmd+A`, `Cmd+C`) and migrate everything into a single zero-knowledge `age`-encrypted vault with **3 commands**:
+
+```bash
+# 1) Parse messy notes 100% locally & offline -> masked preview -> encrypt into vault.age (auto-clears clipboard!)
+allkey paste --clipboard
+
+# 2) Enable zero-knowledge end-to-end encrypted cloud sync with Auto-Sync (only age ciphertext ever leaves your device):
+allkey cloud icloud                                                                # Native macOS iCloud Drive
+# Or cross-platform private GitHub repo (<owner>/allkey-vault, strictly --private): allkey cloud github
+# Or WebDAV (Jianguoyun / Nextcloud / Alist / Synology, zero C deps):
+#   allkey cloud webdav --url https://dav.jianguoyun.com/dav/allkey/vault.age --user you@example.com
+# Or any synced folder (OneDrive / Dropbox / Syncthing): allkey cloud dir ~/OneDrive/allkey
+
+# 3) On a new computer, pull your encrypted vault.age and unlock everything with 1 master passphrase:
+allkey cloud pull && allkey unlock
+```
+
+- **100% local offline smart parser (zero network / zero LLM calls)**: Understands `KEY=VALUE`, `export KEY="VALUE"`, mixed labels/colons/spaces (`openai: sk-proj-...`, `cloudflare deploy cfut_...`, `gemini AIzaSy...`), and heading-above-token layouts (`Company DeepSeek` followed by the key on the next line). Automatically normalizes names & presets, numbers duplicates (`OPENAI_API_KEY`, `OPENAI_API_KEY_2`), and preserves original context in `note`.
+- **Zero-knowledge cloud Auto-Sync**: Once configured, every `set`, `set-file`, `import`, `paste`, or `rm` automatically pushes the updated encrypted `vault.age` to the cloud. When offline, local saves always succeed and print a gentle reminder to run `allkey cloud push` later.
+
+---
+
 ## Why `allkey`?
 
 Developers in the AI coding era face three recurring credential headaches:
@@ -126,7 +150,9 @@ allkey apply all
 - `allkey scan [--json]` — zero-leak local credential inventory
 - `allkey set <NAME> [--preset <p>] [--note "<text>"] [--stdin] [--json]`
 - `allkey set-file <NAME> --file <path> [--target <path>] [--preset <p>] [--mode <octal>] [--json]`
-- `allkey import <ssh|github|npm|pypi|wireguard|apple-dev|proxy> [--file <path>] [--json]`
+- `allkey import <ssh|github|npm|pypi|wireguard|apple-dev|proxy|notes> [--file <path>] [--clipboard] [--dry-run] [--yes] [--json]`
+- `allkey paste [--clipboard] [--clear-clipboard] [--stdin] [--file <path>] [--dry-run] [--yes] [--json]` — shortcut for `allkey import notes` (offline Apple Notes migration with masked preview & clipboard auto-clear)
+- `allkey cloud <icloud|github|webdav|dir|push|pull|status|off> [--json]` — zero-knowledge encrypted cloud sync (iCloud Drive, strictly private GitHub repo, WebDAV, synced folder) with Auto-Sync
 - `allkey list [--preset <p>] [--json]` — AI-safe metadata catalog (zero plaintext)
 - `allkey presets [--json]`
 - `allkey rm <NAME> [--json]`
