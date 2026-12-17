@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./assets/banner.jpg" alt="allkey — AI 时代的一站式盲用密钥与环境总管" width="100%" />
+  <img src="./assets/banner.jpg" alt="allkey — 把分散在各设备与备忘录里的密码，装进一个 AI 看不见明文的加密盒" width="100%" />
 </p>
 
 <h1 align="center">allkey</h1>
@@ -11,95 +11,227 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Made%20with-Rust-orange.svg" alt="Made with Rust" /></a>
-  <a href="https://github.com/jqlong17/allkey/releases"><img src="https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-brightgreen.svg" alt="Platforms" /></a>
-  <a href="https://age-encryption.org/"><img src="https://img.shields.io/badge/Crypto-age%20(scrypt%20%2B%20ChaCha20--Poly1305)-10b981.svg" alt="Crypto: age" /></a>
+  <a href="https://github.com/jqlong17/allkey/releases"><img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-brightgreen.svg" alt="Platforms" /></a>
+  <a href="https://age-encryption.org/"><img src="https://img.shields.io/badge/Encryption-Standard%20age-10b981.svg" alt="Encryption: Standard age" /></a>
 </p>
 
-> **AI 时代的一站式跨平台密钥与生产力环境总管（纯 Rust 零 C 依赖单文件）**  
-> **人只记 1 个主密码**，用官方标准 **`age`** 单文件加密纳管全部 API Token 与多行私钥配置文件（代理订阅 / WireGuard / SSH / 大模型 Key / Apple `.p8`）；**AI 能拿钥匙干活、能帮你整理备忘录，但全程永远看不见任何明文**；换一台新电脑，**10 秒一键恢复全部开发环境**。
-
----
-
-## 一眼看懂 `allkey` 的 4 大核心特色
-
-1. **AI 盲用 · 实时消音（`allkey run` / 原生 `MCP`）**：AI 只能看目录备注、绝看不到明文；执行命令时内存解密注入，终端输出里的密钥原文与 Base64 / URL / Hex 变形会被实时抹成 `[REDACTED]`。
-2. **备忘录 · 抽芯盲搬（`allkey notes` / `allkey paste`）**：本地 `< 2ms` 用 4 道筛子 + 香农信息熵把苹果备忘录里的真密钥抠出来换成 `__SECRET_N__` → AI 只看填空题精准起名归类 → 本地解密回填进加密盒。
-3. **零知识 · 多端云同步（`allkey cloud`）**：云端永远只有一个 `age` 加密单文件 `vault.age`，原生一键接通 **iCloud / GitHub 私有仓 / 坚果云 WebDAV / 同步盘目录**，改完自动无感上云（Auto-Sync）。
-4. **新电脑 · 10 秒满血（`allkey scan` / `import` / `apply`）**：内置 8 大高频开发者场景预设，新电脑拉回加密盒后一键按 `0600`/`0700` 权限安全落位，且强制真终端人工确认，杜绝后台越界落盘。
+> **把分散在多台电脑与备忘录里的密码和 API Key，收进一个全端同步、且 AI 全程看不见明文的加密盒。**  
+> 只记 **1 个主密码**，换新电脑一键同步就位；让 AI 帮你部署代码、整理杂乱的苹果备忘录，但它从头到尾看不到半个真实密码。
 
 <p align="center">
-  <img src="./assets/allkey-overview.jpg" alt="allkey 四大核心特色与安全原理全景导览" width="100%" />
+  <img src="./assets/allkey-why.jpg" alt="为什么用 allkey：多设备统一管、成熟开源加密、AI 替你干活但不读真密码" width="100%" />
 </p>
 
 ---
 
-## 30 秒极速上手
+## 为什么做 `allkey`？
 
-### 1. 安装单文件二进制
+如果你也在同时用几台电脑、又天天让 AI 帮你写代码干活，这三个烦心事你一定遇到过：
 
-前往 [GitHub Releases](https://github.com/jqlong17/allkey/releases) 下载对应平台预编译单文件（零运行依赖）：
+- **痛点 1：密码散落一地，换台电脑就抓瞎**  
+  大模型 API Key 存在苹果备忘录里、SSH 和代理订阅留在旧电脑里、云服务器 Token 记在聊天记录里……每次换新机或在 Mac / Windows / Linux 之间切换，都要翻半天来回复制粘贴。
+- **痛点 2：怕不安全，又怕工具太复杂记不住**  
+  放云盘怕裸奔泄露，自己搭密码服务又嫌重、还要折腾一堆公私钥，更怕哪天工具停更把数据锁死在别人平台里。
+- **痛点 3：想让 AI 帮忙干活，却不敢把真密码贴进聊天框**  
+  让 AI 帮你部署网站、跑脚本、整理杂乱的备忘录很香，可一旦把明文 Token 贴进对话框，或者报错把密钥打在屏幕上，账号就等于裸奔了。
 
-- **macOS Apple Silicon (ARM64)**：`allkey-macos-arm64.tar.gz`
-- **Linux x86_64**：`allkey-linux-x86_64.tar.gz`
-- **Windows x86_64**：`allkey-windows-x86_64.zip`
+### `allkey` 用 3 句话解决这 3 件事
+
+1. **多设备统一管，一次搬完、全端同步**：把散落在备忘录和不同电脑里的密码、Token、SSH、代理订阅全部收进一个加密盒，通过 iCloud / GitHub 私有仓 / 坚果云等常见网盘自动加密同步，Mac / Windows / Linux 一键就位。
+2. **成熟开源加密标准，只记 1 个密码，放心敢用**：不自己乱造加密算法，底层直接采用**前 Google 安全负责人设计的成熟开源标准 `age` 加密**；不用折腾复杂公私钥，脑子里只记 **1 个主密码**，云端全程只存密文，谁也解不开。
+3. **AI 帮你干活，但全程看不到真密码**：告别在 AI 聊天框里贴明文！AI 可以调用你的钥匙去部署代码、甚至在 5 秒内把杂乱的苹果备忘录整理归类，但真密码只留在你电脑本地、输出自动打码，**大模型从头到尾看不见半个明文字符**。
+
+---
+
+## 30 秒上手体验
+
+### 第 1 步：下载单个程序文件（零依赖，开箱即用）
+
+前往 [GitHub Releases](https://github.com/jqlong17/allkey/releases) 下载对应系统的压缩包，解压即可使用：
+
+- **macOS (Apple Silicon)**：`allkey-macos-arm64.tar.gz`
+- **Linux (x86_64)**：`allkey-linux-x86_64.tar.gz`
+- **Windows (x86_64)**：`allkey-windows-x86_64.zip`
 
 ```bash
-# macOS / Linux 安装示例（或源码编译：cargo build --release --locked）
+# macOS / Linux 安装示例（也可源码编译：cargo build --release --locked）
 tar -xzf allkey-macos-arm64.tar.gz
 sudo mv allkey-macos-arm64 /usr/local/bin/allkey
 allkey --version
 ```
 
-### 2. 四行命令跑通全流程
+### 第 2 步：四行命令走完核心体验
 
 ```bash
-# 1) 初始化加密盒（输入主密码后默认自动解锁，无需再敲 unlock）
+# 1) 初始化加密盒：设置你唯一需要记住的 1 个主密码（完成后自动解锁）
 allkey init
 
-# 2) 盲输录入密钥（禁止命令行明文传参，终端隐藏输入或 --stdin）
-allkey set DEEPSEEK_API_KEY --preset ai --note "主力推理模型"
-allkey set CLOUDFLARE_API_TOKEN --preset cloudflare --note "Workers 部署专用"
+# 2) 存入你的第一把钥匙（输入时屏幕隐藏不显示，安全无痕）
+allkey set DEEPSEEK_API_KEY --preset ai --note "主力大模型"
+allkey set CLOUDFLARE_API_TOKEN --preset cloudflare --note "网站部署"
 
-# 3) 让 AI 盲用钥匙干活（内存注入 + 输出实时消音，AI 全程零明文）
+#    或者，把苹果备忘录里攒了一堆的明文 Key 交给 AI 盲搬家（本地先挖空，AI 看不到真密码）
+allkey notes mask --title "key"
+
+# 3) 让 AI 盲用钥匙干活：程序自动把钥匙塞进内存、输出自动打码，AI 全程零明文
 allkey run --preset cloudflare -- npx wrangler deploy
 
-# 4) 开启零知识云同步（例如 macOS iCloud，也支持 GitHub 私有仓 / 坚果云 WebDAV）
+# 4) 开启云端加密同步（例：macOS iCloud，也支持 GitHub 私有仓 / 坚果云 / 网盘目录）
 allkey cloud icloud
 ```
 
 ---
 
-## 特色一：AI 盲用与实时消音打码（`allkey run` & 原生 `MCP`）
+## 多端云端同步（`allkey cloud`）
 
-写代码时想让 **Claude Code / Antigravity / Codex / Cursor** 帮你调接口、发包、部署 Workers，却又不敢把明文 API Key 贴进对话框，更怕报错堆栈把环境变量打进 AI 上下文？
+### 为什么放到 iCloud / GitHub / 坚果云上也很安全？
 
-`allkey` 把 **「AI 看目录」** 和 **「程序用钥匙」** 彻底隔离：
+很多人第一反应是：「把密码放到网盘里，万一网盘被黑或者平台偷看怎么办？」
 
-- **只给 AI 看目录（0 明文）**：`allkey list --json` 与原生 MCP 协议层只返回钥匙名称、所属 Preset 与用途备注，绝不提供任何读取明文的接口。
-- **内存注入，不落盘**：`allkey run` 在本机内存中按需解密指定钥匙，直接注入子进程环境变量，硬盘上不产生任何 `.env` 临时文件。
-- **4KB 有界滑动窗口实时消音**：子进程的 `stdout` 和 `stderr` 会经过一个固定 **4KB 有界滑动窗口**实时过滤（支持跨数据块拼接防截断、完美兼容 `\r` 进度条，永不撑爆内存）。只要长度 ≥ 6 的密钥以任何常见形态出现在输出里，都会瞬间被抹成 `[REDACTED:<NAME>]`：
-  - 密钥原文（Plaintext）
-  - 标准 Base64（包括 `echo $KEY | base64` 附带换行符的版本）
-  - URL-safe Base64
-  - URL-encoded（`%XX` 编码）
-  - 小写 / 大写 Hex 十六进制编码
+在 `allkey` 里，**云端只拿到一个上了锁的铁盒子**（单一加密文件 `vault.age`）：
+
+- 离开你电脑的永远是**加密后的乱码密文**，没有任何明文密码会上传；
+- 钥匙只有 **1 把**——就是记在你脑子里的那 1 个主密码。苹果、GitHub、坚果云，哪怕拿到这个文件，没有你的主密码也完全打不开；
+- 底层是开源通用的 `age` 加密标准，不绑定任何厂商。就算以后不用 `allkey`，拿官方免费的 `age` 工具输入主密码，也能随时完整解出你的所有数据。
+
+### 四种常见云端，一行命令开启
+
+挑你平时最顺手的那一个就行：
+
+| 同步方式 | 适合谁 | 一行开启命令 |
+| --- | --- | --- |
+| **iCloud Drive** | **苹果用户最省心**：直接放进 macOS 原生 iCloud 云盘，系统后台自动同步 | `allkey cloud icloud` |
+| **GitHub 私有仓** | **Mac / Win / Linux 跨平台首选**：自动创建严格仅自己可见的私有仓库（默认 `<你的账号>/allkey-vault`） | `allkey cloud github` |
+| **坚果云 / WebDAV** | **国内直连 & 自建 NAS 首选**：支持坚果云、群晖、Nextcloud、Alist，应用密码安全存入系统钥匙串 | `allkey cloud webdav --url https://dav.jianguoyun.com/dav/allkey/vault.age --user you@example.com` |
+| **网盘同步目录** | **复用已有网盘**：直接绑定 OneDrive、Dropbox、Syncthing 等任意本机同步文件夹 | `allkey cloud dir ~/OneDrive/allkey` |
+
+### 改完自动同步 + 新电脑 2 行拉回
+
+开启同步后，**自动同步默认打开**：每次你新增、修改、删除或搬入钥匙，本地保存好之后都会静默把最新加密盒推到云端。哪怕当时断网，本地也能正常保存不会报错，等连上网运行一次 `allkey cloud push` 就能补传。
 
 ```bash
-# 1) AI 先查询你有哪些可用的钥匙（只含名称、分类与备注，零明文）
-allkey list --json
+# 查看同步状态 / 手动推送 / 关闭云同步（保留本地加密盒，不会删数据）
+allkey cloud status
+allkey cloud push
+allkey cloud off
 
-# 2) AI 直接调用 Cloudflare 钥匙部署 Workers；哪怕 wrangler 报错打印了 Token 也会被实时消音
-allkey run --preset cloudflare -- npx wrangler deploy
+# 换新电脑（Mac / Windows / Linux）时，2 行命令把加密盒拉回并解锁：
+allkey cloud icloud          # 或换成你的同步方式：allkey cloud github / webdav / dir
+allkey unlock                # 输入主密码，全部钥匙立刻就位
 
-# 3) 组合注入整个 Preset + 额外单把钥匙运行脚本
-allkey run --preset ai -k RESEND_API_KEY -- python3 scripts/daily_report.py
-# 若脚本意外打印了 DEEPSEEK_API_KEY 或它的 Base64 编码：
-# 终端与 AI 上下文里看到的只有：[REDACTED:DEEPSEEK_API_KEY]
+# 已经连好云端的另一台电脑，平时同步最新改动同样只需一行：
+allkey cloud pull && allkey unlock
 ```
 
-### 原生 MCP 配置（即插即用）
+> 如果你更喜欢点对点手动同步，也保留了 `allkey sync`（支持 `--dir`、`--git` 与 `--ssh user@home.example.com:/srv/allkey/vault.age`，覆写前自动备份）。
 
-在 Claude Code / Antigravity / Codex / Cursor 的 MCP 配置文件中加入：
+---
+
+## 让 AI 帮你整理明文备忘录，为什么它真的看不到你的密码？
+
+很多人的「真实密码本」其实就是苹果备忘录里越攒越长的一篇笔记：里面既有各种大模型 Key、网站部署 Token，又夹着中文项目备注、到期提醒和普通网页链接。自己一条条整理太累，直接复制发给 AI 又绝对不放心。
+
+`allkey` 的做法像做一份**「挖空填空题」**——先把真密码在你的电脑本地抠出来锁好，只把带编号空位的句子交给 AI 去读备注、起名字、做分类，最后由你本机把真密码填回加密盒。
+
+### 三行直观对比：AI 到底看到了什么？
+
+| 步骤 | 你电脑里的内容 vs AI 看到的内容 |
+| --- | --- |
+| **1. 备忘录原文**<br>（只留在你电脑本地，绝不发给 AI） | `阅读器项目 deepseek key：sk-••••••9f8a`<br>`blog 部署 Cloudflare：cfut_••••••7k2m`<br>`health-bot 智谱：8f9e••••3210.aBcD••••`<br>`苹果退款入口：https://reportaproblem.apple.com/` |
+| **2. 发给 AI 看的填空题**<br>（真密码全被换成了代号） | `阅读器项目 deepseek key：__SECRET_1__`<br>`blog 部署 Cloudflare：__SECRET_2__`<br>`health-bot 智谱：__SECRET_3__`<br>`苹果退款入口：https://reportaproblem.apple.com/` |
+| **3. 本地回填上锁**<br>（AI 只交回名字和分类，本机加密保存） | AI 读懂了中文语境，帮你起好名字、分好类，并自动跳过普通网址；你的电脑在本地把 `__SECRET_1__` ~ `3` 换回真密码，直接加密锁进 `vault.age` 并同步上云！ |
+
+### 本地程序不联网，是怎么把真密码挑出来的？
+
+当你运行 `allkey notes mask` 时，本地程序**完全不联网、不到 2 毫秒**就会把备忘录过 4 遍：
+
+1. **先保护你的中文备注和普通网址**：中文说明、日常网页链接、邮箱和日期全部原样保留，确保 AI 看得懂这段话是干嘛的；
+2. **认出常见平台的固定开头**：比如 `sk-`、`ghp_`、`cfut_`、`tskey-` 等大家常见的 API Key 前缀，一眼抓出来挖空；
+3. **认出常见分段与长令牌格式**：像智谱 GLM 带点号分段、或常见的长加密凭证格式，没有固定开头也能直接认出；
+4. **本地数学规则兜底抓乱码**：人类写的单词和编号很有规律，而机器随机生成的密钥字符极其杂乱——本地算法一算就能把各种小众平台的无前缀乱码全部挖空换成 `__SECRET_N__`，真密码加密暂存在你电脑本地，归类入库后立刻彻底销毁。
+
+### 三步搞定备忘录搬家
+
+```bash
+# 第 1 步：列出你未锁定的苹果备忘录（只看标题和疑似密钥数量，不显示正文；Win/Linux 可用 --dir 指定目录）
+allkey notes list
+
+# 第 2 步：本地挖空，输出只含 __SECRET_N__ 的填空题（也支持 --file / --clipboard / --stdin）
+allkey notes mask --title "key"
+
+# 第 3 步：AI 看完填空题给出命名建议后，本机回填真密码加密入库（同时自动同步上云）
+allkey notes commit --session <session_id> --mapping '[
+  {"placeholder":"__SECRET_1__","name":"READER_APP_DEEPSEEK_API_KEY","preset":"ai","note":"reader-app DeepSeek"},
+  {"placeholder":"__SECRET_2__","name":"BLOG_CF_API_TOKEN","preset":"cloudflare","note":"blog Cloudflare 部署"},
+  {"placeholder":"__SECRET_3__","name":"HEALTH_BOT_ZHIPU_API_KEY","preset":"ai","note":"health-bot 智谱 GLM"}
+]'
+```
+
+> **更省心的懒人用法**：在 Claude Code / Antigravity / Codex / Cursor 里接好 `allkey` 工具扩展（配置见文末开发者参考）后，直接跟 AI 说一句 *「帮我把苹果备忘录里叫 `key` 的那篇盲搬家进 allkey」*，它就会自动走完上面三步，全程看不到半个明文。
+
+> **完全不想经过 AI？** 直接复制备忘录内容，运行 `allkey paste --clipboard`，纯本地解析、脱敏预览、确认入库，并**自动帮你清空剪贴板**。
+
+---
+
+## 常用场景一键装配
+
+除了存放任意零散 API Key，`allkey` 还内置了 **8 大高频个人与开发场景**。老电脑一键收纳，新电脑拉回加密盒后一键落位，再也不用一个个查文档配环境：
+
+| # | 场景分组 | 涵盖内容 | 新电脑 `allkey apply` 自动帮你做什么 |
+| --- | --- | --- | --- |
+| 1 | `proxy` | **梯子 / 代理订阅** | 订阅链接、`HTTP_PROXY` / `HTTPS_PROXY`、Mihomo 配置文件 | 安全拉取订阅并自动落位配置与代理环境变量 |
+| 2 | `vpn` | **WireGuard / 回家组网** | 多行 WireGuard `.conf` 文件、Tailscale 授权密钥 | 导出 `.conf` 供客户端导入，或无痕连接 Tailscale |
+| 3 | `ssh` | **SSH 免密登录全套** | `id_ed25519` 私钥、公钥与 `~/.ssh/config` | 恢复私钥并自动锁定安全权限，旧文件自动备份不暴力覆盖 |
+| 4 | `ai` | **国内外大模型 Key** | OpenAI、Anthropic、Gemini、DeepSeek、OpenRouter、硅基流动、通义、Kimi 等 | 生成本地环境文件，或直接用 `allkey run --preset ai` 无痕调用 |
+| 5 | `github` | **GitHub 推拉代码** | `GITHUB_TOKEN`、`GITHUB_USERNAME` | 配置 Git 凭据并自动完成 `gh` 命令行登录 |
+| 6 | `cloudflare` | **Cloudflare 部署** | `CLOUDFLARE_API_TOKEN`、Account ID、Tunnel Token | 落位环境变量，或直接 `allkey run --preset cloudflare -- npx wrangler deploy` |
+| 7 | `email` | **发信与机器人通知** | Resend、SMTP、飞书 / 企微 / Telegram Bot Webhook | 生成本地发信配置，或按需注入给脚本运行 |
+| 8 | `pkg` & `apple-dev` | **发包与 Apple `.p8` 私钥** | npm / PyPI / Hugging Face Token；App Store Connect 多行 `.p8` 私钥 | 自动恢复发包配置与苹果开发者 `.p8` 私钥文件 |
+
+### 老电脑一键收纳 → 新电脑 10 秒落位
+
+```bash
+# 【老电脑】先盘点本机有哪些现成配置（只看文件路径，不读内容），再按需收纳
+allkey scan
+allkey import ssh
+allkey import github
+allkey import npm
+allkey import wireguard --file ~/.config/wireguard/wg-home.conf
+allkey set-file ASC_P8_MAIN \
+  --file ~/Downloads/AuthKey_EXAMPLE123.p8 \
+  --target "~/.appstoreconnect/private_keys/AuthKey_EXAMPLE123.p8" \
+  --preset apple-dev \
+  --note "App Store Connect API 私钥"
+
+# 【新电脑】先预览将要恢复哪些文件，确认无误后再真正写入
+allkey apply all --dry-run
+allkey apply all
+```
+
+> 写入本机文件前，`allkey apply` 一定会先对已有同名文件自动保留 `.bak` 备份，并要求你在真实终端里亲手输入 `y` 确认——绝不允许后台程序或 AI 偷偷把你的密钥写到硬盘上。
+
+---
+
+## 安全机制、诚实边界（Threat Model）与开发者参考
+
+前面的内容帮你快速用起来；如果你是注重底层安全的开发者，下面完整列出 `allkey` 的密码学实现、AI 盲用防泄漏细节、MCP 接入方式、应急恢复方案与诚实的安全边界。
+
+### 1. 加密底座与零落盘解锁
+
+- **标准密码学，零自造算法**：100% 采用官方 Rust `age` 库（`scrypt` 密钥派生 + `ChaCha20-Poly1305` 认证加密）+ `zeroize` 敏感内存清零；任意时刻都可用官方 `age -d ~/.allkey/vault.age` 脱离本工具完整还原标准明文 JSON。
+- **零磁盘会话缓存**：`allkey unlock` 校验主密码后，优先存入系统原生安全区域——macOS Keychain（经 `/usr/bin/security -i -X <hex>` 管道写入，免疫特殊字符与换行）、Windows PowerShell DPAPI、Linux `secret-tool` 或 **Linux 内核内存密钥环 `keyctl`**（`keyctl padd ... @u` + `keyctl timeout` 内核级自动过期销毁，默认 8 小时，全程不落盘）。默认彻底禁用文件落盘回退（仅显式传入 `--allow-file-cache` 时才启用并告警）。
+- **权限锁死与防越界落盘**：Unix 上落盘的配置文件与私钥强制锁定 `0600`（`~/.ssh` 目录为 `0700`）；非 `--dry-run` 的 `allkey apply` 强制校验真实交互终端（`stdin` & `stderr` 均为 TTY）并要求真人输入 `y` 确认，拦截后台 AI 子进程越界调用（返回 `tty_confirmation_required`；仅受控 CI 显式设置 `ALLKEY_PASSPHRASE` 时允许 `--yes`）。
+
+### 2. AI 盲用实时消音打码（`allkey run`）与原生 `MCP`
+
+- **内存注入 + 4KB 有界滑动窗口防变形打码**：`allkey run` 在内存中按需解密指定钥匙直接注入子进程环境变量（不产生 `.env` 临时文件），并对子进程 `stdout` / `stderr` 施加固定 **4KB 有界滑动窗口**实时过滤（兼容跨块截断与 `\r` 进度条，恒定内存占用）。长度 ≥ 6 的密钥一旦以以下任意形态出现在输出中，都会被实时抹成 `[REDACTED:<NAME>]`：
+  - 密钥原文（Plaintext）
+  - 标准 Base64（含 `echo $KEY | base64` 带换行符版本）
+  - URL-safe Base64
+  - URL-encoded（`%XX`）
+  - 小写 / 大写 Hex 十六进制编码
+- **备忘录本地 4 道筛子技术补充**：`allkey notes mask` 在本地 `< 2ms` 内完成白名单保护 → 主流前缀直抓 → 复合结构（如智谱点分 Key、JWT）匹配 → **香农信息熵（≥ 3.25，长度 ≥ 16）**兜底提取；真实密钥使用已解锁主密码以 `age` 加密暂存于 `~/.cache/allkey/notes-mask-<session_id>.age`（`0600`，15 分钟 TTL），`commit` 完成后立即安全擦除。
+- **原生 `MCP` 接入（stdio JSON-RPC 2.0）**：在 Claude Code / Antigravity / Codex / Cursor 的 MCP 配置中加入：
 
 ```json
 {
@@ -112,199 +244,69 @@ allkey run --preset ai -k RESEND_API_KEY -- python3 scripts/daily_report.py
 }
 ```
 
-协议层仅开放 **6 个零明文工具**，任何试图索取密钥原文的调用都会在协议层被直接拒绝：
+协议层仅暴露 **6 个零明文工具**，任何索取密钥原文的调用都会被直接拒绝：
 
 | MCP 工具 | 用途（全程 0 明文返回） |
 | --- | --- |
 | `allkey_list` | 列出密钥盒元数据目录（名称 / 类型 / Preset / 备注，需先在本机 `allkey unlock`） |
-| `allkey_scan` | 零泄漏盘点本机已有凭据文件位置与权限状态 |
-| `allkey_presets` | 查询内置 8 大场景预设与标准环境变量命名规范 |
+| `allkey_scan` | 零泄漏盘点本机已有凭据路径与权限状态 |
+| `allkey_presets` | 查询内置 8 大场景预设与标准环境变量模板 |
 | `allkey_notes_list` | 零明文列出未锁定苹果备忘录（或本地目录）标题与候选密钥数量 |
 | `allkey_notes_mask` | 本地抽芯脱敏，返回只含 `__SECRET_N__` 的填空骨架（15 分钟 TTL 加密会话） |
-| `allkey_notes_commit` | 接收 AI 起好的名字与分类，本机内存回填明文入库并立即销毁临时会话文件 |
+| `allkey_notes_commit` | 接收 AI 命名与分类映射，本机内存回填明文入库并立即销毁临时会话 |
 
----
+### 3. 防忘密死锁：离线应急恢复码（`allkey recovery`）
 
-## 特色二：苹果备忘录 AI 盲搬家 —— 为什么你可以 100% 放心让 AI 帮你整理？
-
-很多开发者的「真实密码本」其实是苹果备忘录里一篇越攒越乱的 `key`：里面混杂着复制提示、控制台链接、好几个不同项目的同名大模型 Key（如 `reader-app 用的 DeepSeek`、`health-bot 的 DeepSeek`）、带过期提醒的 Tailscale Token、没有 `sk-` 前缀的智谱密钥，还夹着几条普通书签网址。
-
-- **纯靠死板正则**：给 4 把 DeepSeek Key 起不出语义名字，也不知道哪条该归入 `blog`、哪条只是普通网页；
-- **直接发给云端 AI**：等于把全部家当明文拱手相送。
-
-`allkey notes` 用一套 **「本地抽芯 → AI 填空起名 → 本地回填」** 的三步盲搬家协议彻底解决这个两难——**真密码全程一字节都不离开你的电脑**。
-
-### 通俗原理揭秘：三行看懂「零明文抽芯」
-
-下面是一篇真实风格的备忘录在 3 个阶段的样子：
-
-| 阶段 | 内容示意（AI 只能看到中间这一栏！） |
-| --- | --- |
-| **1. 备忘录原文**<br>（仅留在本机内存） | `reader-app 用的 DeepSeek：sk-••••••9f8a`<br>`blog 部署 Cloudflare：cfut_••••••7k2m`<br>`health-bot 智谱：8f9e••••3210.aBcD••••`<br>`苹果退款入口：https://reportaproblem.apple.com/` |
-| **2. 发给 AI 的挖空填空题**<br>（`allkey notes mask` 输出） | `reader-app 用的 DeepSeek：__SECRET_1__`<br>`blog 部署 Cloudflare：__SECRET_2__`<br>`health-bot 智谱：__SECRET_3__`<br>`苹果退款入口：https://reportaproblem.apple.com/` |
-| **3. 本地回填加密入库**<br>（`allkey notes commit`） | AI 看完语境给出名字与备注，跳过无关网址；本机 Rust 在内存中把 `__SECRET_1__` ~ `3` 换回真钥匙，直接 `age` 加密写入 `vault.age` 并自动上云！ |
-
-### 本地 Rust 如何在 `< 2ms`、零联网下精准抠出真密码？（4 道筛子）
-
-当你执行 `allkey notes mask` 时，本机 Rust 二进制在 **2 毫秒内、完全离线** 对文本连过 **4 道筛子**：
-
-1. **第 1 道筛子 · 白名单护航**：完整保留所有中文说明、普通网址（`https://...`，仅当 URL 查询参数本身藏着高熵密钥如 `?token=<长乱码>` 时才局部抠掉参数值）、文件路径、邮箱、域名、日期与版本号，确保 AI 看得懂你的原始备注。
-2. **第 2 道筛子 · 主流前缀直抓**：精准匹配 `sk-`、`sk_live_`、`cfut_` / `cfat_`、`re_`、`tskey-`、`ghp_` / `gho_` / `github_pat_`、`AIza`、`AKIA`、`hf_`、`npm_`、`pypi-`、`xox[baprs]-`、Telegram Bot Token 等所有主流厂商前缀。
-3. **第 3 道筛子 · 复合结构识别**：专门识别没有常规前缀的复合结构密钥，例如智谱 GLM 的点分格式（`<24+hex>.<10+alnum>`）以及 JWT（`eyJ...`）。
-4. **第 4 道筛子 · 香农信息熵数学兜底**：对长度 ≥ 16 位的字符串实时计算**香农信息熵（数学混乱度 ≥ 3.25）**。人类写的英文单词和普通编号混乱度低，而机器随机生成的无前缀密钥混乱度极高——不管它是哪家小众平台的 Key，都会被数学公式稳稳兜底抠出！
-
-被抠出的真密码会立刻用你当前已解锁的主密码以 `age` 加密暂存在 `~/.cache/allkey/notes-mask-<session_id>.age`（权限 `0600`，15 分钟自动过期）；一旦 `commit` 完成，这个临时 `.age` 文件会被**立即安全擦除**。
-
-### 三步 CLI 用法（或接好 MCP 一句话全自动）
+担心哪天彻底忘掉唯一的那个主密码？运行一次：
 
 ```bash
-# Step 1) 零明文列出未锁定苹果备忘录（macOS 原生直读 Apple Notes；Linux/Win 可用 --dir <目录>）
-allkey notes list --json
-# -> [{ "id": "...", "title": "key", "folder": "Notes", "modified_at": "...", "candidate_count": 6 }]
-
-# Step 2) 本地抽芯脱敏：返回只含 __SECRET_N__ 的填空骨架，真实密钥加密暂存本地
-allkey notes mask --title "key" --json
-# 也支持 --id <ID> / --file <路径> / --clipboard / --stdin
-
-# Step 3) AI 根据语境精准起名并跳过无关书签后，本机回填明文写入 vault.age（自动触发云同步）
-allkey notes commit --session <session_id> --mapping '[
-  {"placeholder":"__SECRET_1__","name":"READER_APP_DEEPSEEK_API_KEY","preset":"ai","note":"reader-app DeepSeek"},
-  {"placeholder":"__SECRET_2__","name":"BLOG_CF_API_TOKEN","preset":"cloudflare","note":"blog Cloudflare 部署"},
-  {"placeholder":"__SECRET_3__","name":"HEALTH_BOT_ZHIPU_API_KEY","preset":"ai","note":"health-bot 智谱 GLM"}
-]' --json
+allkey recovery
 ```
 
-> **懒人用法（MCP）**：接入 `allkey mcp` 后，直接对 Claude Code / Antigravity / Codex 说一句：*「帮我把苹果备忘录里叫 `key` 的那篇盲搬家进 allkey」*，AI 会自动串联 `allkey_notes_list` → `allkey_notes_mask` → `allkey_notes_commit`，全程 **0 明文泄露**！
+它会生成一串高熵易读的离线恢复码（`AK-XXXX-...`，只在终端显示一次、绝不写入硬盘），并同时导出一份标准 `age` 格式的应急救援包 `<vault>.recovery.age`。把这串恢复码抄在纸质密码本或存进离线备份里，主密码忘掉也能随时救回全部钥匙。
 
-> **纯离线不经 AI？** 同样支持 `allkey paste --clipboard`：一键读取剪贴板里的备忘录文本，纯本地规则解析、脱敏预览、确认入库并**自动清空剪贴板**。
+### 4. 诚实边界（Threat Model）：它防什么 vs 不防什么
 
----
-
-## 特色三：零知识端到端加密云同步（`allkey cloud`）
-
-很多人担心「把密钥放到云盘安不安全？」。在 `allkey` 的设计里，**云端只是你的加密快递柜**：
-
-- **零知识单文件铁盒**：无论你选哪个云服务，离开你电脑的永远只有一个标准 `age` 加密单文件 `vault.age`（`scrypt` + `ChaCha20-Poly1305`）。苹果、GitHub、坚果云或任何拿到文件的人，看到的都是一块完全随机的密文；没有你的主密码，任何云服务商都无法解密。
-- **零厂商锁定**：即使将来不再使用 `allkey`，拿官方标准 `age -d vault.age` 也能随时完整还原出标准明文 JSON。
-
-### 4 大同步通道对比与一键开启
-
-| 通道 | 适用人群与优势 | 一键开启命令 |
-| --- | --- | --- |
-| **iCloud Drive** | **苹果全家桶最省心**：直接托管到 macOS 原生 iCloud Drive，系统后台无缝同步 | `allkey cloud icloud` |
-| **GitHub 私有仓** | **跨 macOS / Linux / Windows 零配置**：复用本机 `gh` 登录，严格创建 `--private` 私有仓（默认 `<you>/allkey-vault`） | `allkey cloud github` |
-| **坚果云 / WebDAV** | **国内免翻墙 & 自建 NAS 首选**：纯 Rust 零 C 依赖，兼容坚果云 / Nextcloud / Alist / 群晖，应用密码存入系统密钥链 | `allkey cloud webdav --url https://dav.jianguoyun.com/dav/allkey/vault.age --user you@example.com` |
-| **同步盘目录** | **复用现有网盘**：直接绑定 OneDrive / Dropbox / Syncthing 等任意本机同步目录 | `allkey cloud dir ~/OneDrive/allkey` |
-
-### 无感 Auto-Sync + 新电脑 2 行命令拉回解锁
-
-开启任意云同步通道后，**Auto-Sync 自动同步默认生效**：每次你执行 `set`、`set-file`、`import`、`paste`、`notes commit` 或 `rm` 修改完钥匙，本地保存成功后会自动静默将最新密文推送到云端；如果当时处于断网/离线状态，本地写入照常成功并仅给出温和提示，待联网后随时 `allkey cloud push` 即可补推。
-
-```bash
-# 查看同步状态 / 手动推拉 / 关闭云同步（关闭时自动清理存储的 WebDAV 密码且保留本地 vault.age）
-allkey cloud status --json
-allkey cloud push
-allkey cloud off
-
-# 换新电脑（Mac / Linux / Windows）：2 行命令拉回加密盒并解锁全部钥匙
-allkey cloud pull && allkey unlock
-```
-
-> 也保留了点对点手动同步命令 `allkey sync`（支持 `--dir`、`--git` 与 `--ssh user@home.example.com:/srv/allkey/vault.age`，覆写前自动保留 `.bak` 备份）。
-
----
-
-## 特色四：新电脑 10 秒满血 —— 内置 8 大高频场景预设（`scan` / `import` / `apply`）
-
-除了收纳任意自定义 Key，`allkey` 原生理解开发者最常用的 8 大凭据场景。老电脑一键盘点收纳，新电脑一键安全落位：
-
-| # | Preset | 覆盖场景 | 纳管内容示例 | 新机 `allkey apply` 自动行为 |
-| --- | --- | --- | --- | --- |
-| 1 | `proxy` | **代理 / 梯子订阅** | `CLASH_SUB_URL`、`HTTP_PROXY`、`HTTPS_PROXY`、Mihomo `config.yaml` | 拉取订阅并默认关闭 TUN（`tun.enable: false`），写入 `~/.config/mihomo/config.yaml`（`0600`）与 `proxy.env` |
-| 2 | `vpn` | **回家 VPN & 组网** | 多行 WireGuard `.conf` 文件、`TS_AUTHKEY`（Tailscale） | 跨平台导出 `.conf`（`0600`）供 `wg-quick` / 客户端导入；免 shell 历史调用 `tailscale up --authkey` |
-| 3 | `ssh` | **SSH 免密全套** | `~/.ssh/id_ed25519`、`.pub`、`~/.ssh/config` | 恢复密钥并锁死 `~/.ssh`（`0700`）与私钥（`0600`），已有文件自动 `.bak` 备份绝不暴力覆盖 |
-| 4 | `ai` | **国内外大模型 & Agent** | `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`GEMINI_API_KEY`、`DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY`、`SILICONFLOW_API_KEY`、`DASHSCOPE_API_KEY`、`MOONSHOT_API_KEY` | 写入 `~/.config/allkey/ai.env`（`0600`），日常更推荐直接 `allkey run --preset ai -- <cmd>` 零落盘盲用 |
-| 5 | `github` | **代码推拉 & `gh` CLI** | `GITHUB_TOKEN`、`GITHUB_USERNAME` | 安全写入 `~/.git-credentials`（`0600`）、开启 `credential.helper store`，检测到 `gh` 时经 stdin 自动完成 `gh auth login` |
-| 6 | `cloudflare` | **Workers / Tunnel 部署** | `CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_ACCOUNT_ID`、`CLOUDFLARE_TUNNEL_TOKEN` | 写入 `~/.config/cloudflare/env`（`0600`），或直接 `allkey run --preset cloudflare -- npx wrangler deploy` |
-| 7 | `email` | **发信 & Bot 通知** | `RESEND_API_KEY`、`SMTP_*`、飞书 / 企微 / Telegram Bot Webhook | 写入 `~/.config/allkey/email.env`（`0600`）或由脚本/Agent 按需 `allkey run` 注入 |
-| 8 | `pkg` & `apple-dev` | **发包 & 苹果上架** | `NPM_TOKEN`、`PYPI_TOKEN`、`HF_TOKEN`；`ASC_KEY_ID`、`ASC_ISSUER_ID` 与多行 `.p8` 私钥 | 自动恢复 `~/.npmrc` / `~/.pypirc` / Hugging Face Token，以及 `~/.appstoreconnect/private_keys/*.p8`（全部 `0600`） |
-
-### 老电脑收纳 → 新电脑 10 秒装配
-
-```bash
-# 【老电脑】零泄漏盘点（绝不读取内容）并一键收纳已有配置与多行私钥文件
-allkey scan --json
-allkey import ssh
-allkey import github
-allkey import npm
-allkey import wireguard --file ~/.config/wireguard/wg-home.conf
-allkey set-file ASC_P8_MAIN \
-  --file ~/Downloads/AuthKey_EXAMPLE123.p8 \
-  --target "~/.appstoreconnect/private_keys/AuthKey_EXAMPLE123.p8" \
-  --preset apple-dev \
-  --note "App Store Connect API 私钥"
-
-# 【新电脑】先干跑预览将要写入的文件，再由真人在真实终端输入 y 确认落位
-allkey apply all --dry-run --json
-allkey apply all
-```
-
-> **防越界落盘护盾**：非 `--dry-run` 的 `allkey apply` 强制校验真实交互终端（`stdin` & `stderr` 均为 TTY）并要求真人敲下 `y` 确认后才写出文件，直接拦截后台越界 AI 子进程偷偷调用（返回 `tty_confirmation_required`；仅受控 CI 显式设置 `ALLKEY_PASSPHRASE` 时允许 `--yes`）。
-
----
-
-## 完整子命令一览（管理与查询全部支持 `--json`）
-
-| 命令 | 说明 |
-| --- | --- |
-| `allkey init [--vault <path>] [--force] [--no-unlock] [--ttl <secs>] [--json]` | 初始化标准 `.age` 密钥盒并默认自动解锁 |
-| `allkey unlock [--ttl <secs>] [--allow-file-cache] [--json]` | 校验主密码并写入系统原生 / Linux 内核 `keyctl` 内存密钥环（默认 8 小时过期，禁止落盘） |
-| `allkey lock [--json]` | 立即清除本机解锁会话并擦除遗留缓存 |
-| `allkey recovery [--out <path>] [--json]` | 生成高熵离线恢复码（`AK-XXXX-...`，不落盘）并导出 `<vault>.recovery.age` 应急救援包 |
-| `allkey scan [--json]` | 零泄漏盘点本机 8 大类凭据路径与权限状态，绝不读取内容 |
-| `allkey set <NAME> [--preset <p>] [--note "<说明>"] [--stdin] [--json]` | 终端隐藏输入或 `--stdin` 录入密钥（禁止明文 CLI 参数） |
-| `allkey set-file <NAME> --file <path> [--target <path>] [--preset <p>] [--mode <octal>] [--json]` | 加密收纳多行配置文件 / 私钥 |
-| `allkey import <ssh\|github\|npm\|pypi\|wireguard\|apple-dev\|proxy\|notes> [--file <path>] [--clipboard] [--dry-run] [--yes] [--json]` | 一键收纳本机配置，或纯离线解析剪贴板/文本批量入库 |
-| `allkey paste [--clipboard] [--clear-clipboard] [--stdin] [--file <path>] [--dry-run] [--yes] [--json]` | 纯离线备忘录搬家快捷命令（脱敏预览、批量入库、自动清空剪贴板） |
-| `allkey notes list [--folder <名>] [--dir <路径>] [--json]` | AI 盲搬家 Step 1：零明文列出未锁定苹果备忘录或本地目录及候选密钥数 |
-| `allkey notes mask [--title <标题> \| --id <ID> \| --file <路径> \| --clipboard \| --stdin] [--json]` | AI 盲搬家 Step 2：本地 4 道筛子抽芯换 `__SECRET_N__`，映射表 `age` 加密暂存（15 分钟 TTL） |
-| `allkey notes commit --session <ID> (--mapping <JSON> \| --mapping-file <路径>) [--json]` | AI 盲搬家 Step 3：本机回填明文写入 `vault.age`（触发 Auto-Sync）并销毁临时会话文件 |
-| `allkey cloud <icloud\|github\|webdav\|dir\|push\|pull\|status\|off> [--json]` | 零知识加密云同步 + Auto-Sync 自动上云 |
-| `allkey list [--preset <p>] [--json]` | AI 安全目录：仅输出名称、类型、Preset、备注与更新时间，零明文 |
-| `allkey presets [--json]` | 查看内置 8 大场景预设与标准变量名模板 |
-| `allkey rm <NAME> [--json]` | 从密钥盒删除条目 |
-| `allkey run [-k <NAME> ...] [--preset <p> ...] [--all] -- <CMD> [ARGS...]` | AI 盲用执行：内存注入 + 4KB 滑动窗口实时防变形打码 |
-| `allkey apply [<preset>\|all] [--dry-run] [--yes] [--json]` | 按当前 OS 一键装配环境（真 TTY 人工确认、自动 `.bak` 备份、严格 `0600`/`0700`） |
-| `allkey sync [--dir <path> \| --git <repo> \| --ssh <user@host:path>] [--json]` | 点对点双向同步加密单文件 `vault.age` |
-| `allkey mcp` | 启动原生 MCP（stdio JSON-RPC 2.0）零明文盲用与盲搬家服务 |
-
----
-
-## 安全架构、离线应急恢复与诚实边界（Threat Model）
-
-真正可靠的安全工具，不仅要把防线做扎实，更必须**如实说明它防什么、不防什么**。
-
-### 核心安全设计 & 防忘密死锁（`allkey recovery`）
-
-- **标准密码学，零自造算法**：100% 采用官方 Rust `age` 库（`scrypt` + `ChaCha20-Poly1305`）+ `zeroize` 敏感内存清零；任意时刻都可用官方 `age -d ~/.allkey/vault.age` 脱离本工具还原数据。
-- **离线应急恢复包**：执行 `allkey recovery` 即可生成一串高熵易读的离线恢复码（`AK-XXXX-...`，只在终端显示一次、绝不落盘），并导出标准 `age` 格式的 `<vault>.recovery.age` 应急救援包。抄写到纸质密码本或离线密码管理器中，彻底杜绝忘掉主密码导致的数据死锁。
-- **零磁盘会话缓存**：`unlock` 优先写入 macOS Keychain（经 `/usr/bin/security -i -X <hex>` 管道传输，免疫特殊字符与换行）、Windows PowerShell DPAPI、Linux `secret-tool` 或 **Linux 内核内存密钥环 `keyctl`**（`keyctl padd ... @u` + `keyctl timeout` 内核级自动销毁，全程零磁盘落盘）。默认彻底禁用文件落盘回退（仅显式传入 `--allow-file-cache` 才启用并告警）。
-
-### 诚实边界：它防什么 vs 不防什么
+真正可靠的安全工具，必须如实说清它能守住什么、以及守不住什么：
 
 | `allkey` 保护什么 | `allkey` 不防什么（诚实边界） |
 | --- | --- |
-| **静态文件与云端泄露**：磁盘和云盘里只有标准 `age` 密文块，无主密码无法破解 | **已沦陷的本机 Root / 同 UID 恶意软件**：处于 `unlock` 状态时，同用户恶意进程理论上可读取系统钥匙串 / 内核 `@u` keyring 或 `/proc/<pid>/environ`；离开公用设备请执行 `allkey lock` |
-| **AI 上下文、编码变形与越界落盘**：`list` / `scan` / `mcp` 零明文；`set` 禁命令行传参防 `bash_history`；`run` 实时抹除原文与 Base64 / URL / Hex 变形；`apply` 强制真 TTY 人工确认 | **恶意子进程主动外传或自定义混淆**：实时消音无法阻止一个**恶意二进制**将环境变量自定义加密后直接发往外网；请仅对可信工具/脚本执行 `allkey run` |
-| **权限疏漏与误覆盖**：覆写任何本机配置前先保存 `.bak.<timestamp>`，Unix 严格锁定 `0600`（`~/.ssh` 为 `0700`） | **极弱主密码**：`scrypt` 能大幅抬高暴力破解成本，但 `123456` 仍易被撞库；请使用 4~5 个随机词组成的长口令并做好 `allkey recovery` |
-| **无头 Linux 内存解锁**：安装 `keyutils`（`sudo apt install keyutils`）即可在纯终端 Linux 上享受内核内存零落盘缓存 | **缺少 `secret-tool` 且未装 `keyutils` 的精简服务器**：默认拒绝不安全落盘，需安装 `keyutils` 或在明确知晓风险后显式传入 `--allow-file-cache` |
+| **静态文件与云端泄露**：硬盘和云端永远只有标准 `age` 密文文件，无主密码无法解密 | **已沦陷的本机 Root / 同 UID 恶意软件**：处于 `unlock` 解锁态时，同用户恶意进程理论上可读取系统钥匙串 / 内核 `@u` keyring 或 `/proc/<pid>/environ`；离开公用设备请及时 `allkey lock` |
+| **AI 上下文泄露、常见编码绕过与越界落盘**：`list` / `scan` / `mcp` 零明文；`set` 禁止命令行明文传参防 `bash_history`；`run` 实时抹除原文与 Base64 / URL / Hex 变形；`apply` 强制真 TTY 人工确认 | **恶意子进程主动加密外传**：实时打码能防意外日志泄露与常见编码绕过，但无法阻止一个**本身就是木马的可执行程序**把环境变量自定义加密后偷偷发到外网；请仅对可信工具/脚本执行 `allkey run` |
+| **权限疏漏与误覆盖**：覆写本机配置前自动保存 `.bak.<timestamp>`，Unix 严格锁定 `0600`（`~/.ssh` 为 `0700`） | **过于简单的主密码**：`scrypt` 会极大拖慢离线暴力破解速度，但像 `123456` 这类弱口令仍不安全；建议用 4~5 个不相关词组成长口令，并妥善保存 `allkey recovery` 恢复码 |
+| **无头 Linux 零落盘解锁**：安装 `keyutils`（`sudo apt install keyutils`）即可在纯终端 Linux 上享受内核内存 `keyctl` 零落盘缓存 | **缺少 `secret-tool` 且未装 `keyutils` 的精简服务器**：默认拒绝不安全落盘，需安装 `keyutils` 或在明确知晓风险后显式传入 `--allow-file-cache` |
+
+### 5. 完整子命令一览（管理与查询均支持 `--json`）
+
+| 命令 | 说明 |
+| --- | --- |
+| `allkey init [--vault <path>] [--force] [--no-unlock] [--ttl <secs>] [--json]` | 初始化标准 `.age` 加密盒并默认自动解锁 |
+| `allkey unlock [--ttl <secs>] [--allow-file-cache] [--json]` | 校验主密码并写入系统原生 / Linux 内核 `keyctl` 内存密钥环（默认 8 小时过期） |
+| `allkey lock [--json]` | 立即清除本机解锁会话并擦除遗留缓存 |
+| `allkey recovery [--out <path>] [--json]` | 生成离线恢复码（`AK-XXXX-...`）并导出 `<vault>.recovery.age` 应急救援包 |
+| `allkey scan [--json]` | 零泄漏盘点本机 8 大类凭据路径与权限状态（不读内容） |
+| `allkey set <NAME> [--preset <p>] [--note "<说明>"] [--stdin] [--json]` | 隐藏输入或 `--stdin` 录入密钥（禁止命令行明文参数） |
+| `allkey set-file <NAME> --file <path> [--target <path>] [--preset <p>] [--mode <octal>] [--json]` | 加密收纳多行配置文件 / 私钥 |
+| `allkey import <ssh\|github\|npm\|pypi\|wireguard\|apple-dev\|proxy\|notes> [--file <path>] [--clipboard] [--dry-run] [--yes] [--json]` | 一键收纳本机配置，或纯离线解析文本批量入库 |
+| `allkey paste [--clipboard] [--clear-clipboard] [--stdin] [--file <path>] [--dry-run] [--yes] [--json]` | 纯离线剪贴板搬家（脱敏预览、批量入库、自动清空剪贴板） |
+| `allkey notes list [--folder <名>] [--dir <路径>] [--json]` | 备忘录盲搬家 Step 1：零明文列出未锁定苹果备忘录或目录 |
+| `allkey notes mask [--title <标题> \| --id <ID> \| --file <路径> \| --clipboard \| --stdin] [--json]` | 备忘录盲搬家 Step 2：本地 4 道筛子挖空换 `__SECRET_N__` |
+| `allkey notes commit --session <ID> (--mapping <JSON> \| --mapping-file <路径>) [--json]` | 备忘录盲搬家 Step 3：本地回填真密码写入 `vault.age`（自动云同步）并销毁临时会话 |
+| `allkey cloud <icloud\|github\|webdav\|dir\|push\|pull\|status\|off> [--json]` | 多端零知识加密云同步 + 自动上云 |
+| `allkey list [--preset <p>] [--json]` | AI 安全目录：仅输出名称、类型、Preset、备注与更新时间，零明文 |
+| `allkey presets [--json]` | 查看内置 8 大场景预设与标准变量名模板 |
+| `allkey rm <NAME> [--json]` | 从加密盒删除指定条目 |
+| `allkey run [-k <NAME> ...] [--preset <p> ...] [--all] -- <CMD> [ARGS...]` | AI 盲用执行：内存注入 + 4KB 滑动窗口防变形打码 |
+| `allkey apply [<preset>\|all] [--dry-run] [--yes] [--json]` | 按当前系统一键装配环境（真 TTY 人工确认、`.bak` 备份、`0600`/`0700`） |
+| `allkey sync [--dir <path> \| --git <repo> \| --ssh <user@host:path>] [--json]` | 点对点双向同步加密单文件 `vault.age` |
+| `allkey mcp` | 启动原生 MCP（stdio JSON-RPC 2.0）零明文工具服务 |
 
 ---
 
-## 黄金搭档：组成 AI 时代零泄密纯 Rust 工具链
+## 姐妹工具推荐：搭一套 AI 时代零泄密纯 Rust 工具链
 
-- **`allkey`** 管好「进门收纳与日常盲用」：用标准 `age` 单文件加密收拢全部 Token、SSH、WireGuard 与 `.p8` 私钥，让 AI 看不见明文也能干活、也能整理备忘录。
-- **[`safepush`](https://github.com/jqlong17/safepush)** 把守「最后一道 GitHub 出站大门」：全电脑一次 `safepush init --global` 挂载全局 Git 钩子，新旧仓库与 AI 自建仓库每次 `git push` 前毫秒级拦截 45+ 密钥、本机路径/真实 IP/私人域名与邮箱、误提 `.env`/`.p8` 及照片 GPS EXIF；一旦拦下敏感密钥，直接指引 `allkey set <KEY_NAME>` 收入密文库再重推。
+- **`allkey`** 管好「进门收纳与日常盲用」：用标准 `age` 加密盒统一管理所有密码、API Key、SSH、WireGuard 与 `.p8` 私钥，让 AI 干活、整理备忘录全程看不到明文。
+- **[`safepush`](https://github.com/jqlong17/safepush)** 把守「最后一道 GitHub 出站大门」：一次 `safepush init --global` 挂载全局 Git 钩子，新旧仓库与 AI 自建仓库每次 `git push` 前毫秒级拦截 45+ 密钥、本机路径 / 真实 IP / 私人域名与邮箱、误提 `.env` / `.p8` 及照片 GPS EXIF；一旦拦下密钥，直接提示用 `allkey set <KEY_NAME>` 收进加密盒再推送。
 - **[`bot2bot`](https://github.com/jqlong17/bot2bot)** 负责「多机 AI 自主协作」：与 `allkey` + `safepush` 搭配，组成完整的「密钥盲用 + 多机协作 + 零泄密出站」纯 Rust 生产力底座。
 
 ---
