@@ -205,6 +205,14 @@ allkey apply all
 
 ---
 
+## 黄金搭档：搭配 [`safepush`](https://github.com/jqlong17/safepush) 守住 GitHub 出站大门
+
+- **`allkey`** 负责「管好进门与日常盲用」：用标准 `age` 单文件加密收拢全部 Token、SSH、WireGuard 与 `.p8` 私钥，让 AI 看不见明文也能干活。
+- **[`safepush`](https://github.com/jqlong17/safepush)** 负责「把守最后一道推送防线」：全电脑一次 `safepush init --global` 挂载全局 Git 钩子，新旧仓库与 AI 自建仓库每次 `git push` 前自动毫秒级拦截 45+ 密钥、本机路径/真实 IP/私人域名/私人邮箱、误提 `.env`/`.p8` 与照片 GPS EXIF；一旦拦下可疑密钥，直接指引 `allkey set <KEY_NAME>` 迁入密文库再重推。
+- 搭配多机 AI 协作工具 [`bot2bot`](https://github.com/jqlong17/bot2bot)，即可组成完整的「密钥收纳 + AI 自主协作 + 零泄密出站」纯 Rust 工具链。
+
+---
+
 ## License
 
 MIT © 2026 Ruska R

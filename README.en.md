@@ -167,6 +167,14 @@ Add to your AI coding host (Antigravity / Claude Code / Codex / Cursor):
 
 ---
 
+## Golden Pairing: Guard Your Git Pushes with [`safepush`](https://github.com/jqlong17/safepush)
+
+- **`allkey`** eliminates plaintext sprawl at the source via a single `age`-encrypted vault and real-time redacted `allkey run`.
+- **[`safepush`](https://github.com/jqlong17/safepush)** guards the outbound GitHub gate globally across every existing and brand-new repo (`safepush init --global`), catching 45+ secret formats, local paths/real IPs/personal domains/emails, accidental `.env`/`.p8` commits, and JPEG EXIF GPS tags in milliseconds — and guides you straight to `allkey set <KEY_NAME>` whenever a secret is blocked.
+- Pair with [`bot2bot`](https://github.com/jqlong17/bot2bot) for multi-machine AI CLI teaming with zero plaintext leaks.
+
+---
+
 ## License
 
 MIT © 2026 Ruska R
