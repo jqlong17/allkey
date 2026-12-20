@@ -3,7 +3,7 @@
   "name": "io.github.jqlong17/allkey",
   "title": "allkey",
   "description": "AI-blind age-encrypted secret manager & zero-plaintext Apple Notes migration MCP server.",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "websiteUrl": "https://github.com/jqlong17/allkey",
   "repository": {
     "url": "https://github.com/jqlong17/allkey",
@@ -14,7 +14,7 @@
       "registryType": "cargo",
       "registryBaseUrl": "https://crates.io",
       "identifier": "allkey",
-      "version": "0.4.1",
+      "version": "0.5.0",
       "transport": {
         "type": "stdio"
       },
