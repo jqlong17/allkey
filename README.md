@@ -257,6 +257,29 @@ mkdir -p ~/.codex/skills/allkey && curl -fsSL https://raw.githubusercontent.com/
 
 ### 2. AI 盲用实时消音打码（`allkey run`）与原生 `MCP`
 
+#### 解锁过期后的行为
+
+`run` 先检查已有凭据。默认仅在 stdin 和 stderr 都是终端时隐藏输入主密码。桌面上的 IDE、Agent 或 stdio 服务可以按调用启用弹窗，也可以在现有的 `~/.allkey/config.json` 中加入 `"prompt": "auto"`。
+
+```bash
+allkey run --prompt auto -k GITHUB_TOKEN -- gh repo list
+```
+
+| `--prompt` | 没有可用凭据时 |
+|---|---|
+| `tty`（默认） | 仅在 stdin 和 stderr 都连接终端时询问，密码只用于本次调用 |
+| `auto` | 交互终端使用 CLI，管道调用可在本机桌面弹窗。SSH 无交互终端时直接失败，即使开启 X11 转发 |
+| `gui` | 仅允许本机桌面弹窗。SSH 和无桌面环境直接失败 |
+| `never` | 禁止询问。适用于无人值守任务 |
+
+`--non-interactive` 优先于 `--prompt`，命令行优先于配置。设置了 `CI` 时，`auto` 和 `gui` 都不询问。原生 `allkey mcp` 不会弹窗，`apply` 的终端确认规则保持不变。
+
+macOS 和 Windows 使用原生密码框。Linux 需要本地图形会话及 `/usr/bin` 下的 `pinentry-qt`、`pinentry-gnome3` 或 `pinentry-gtk-2`，先选择授权范围，再输入主密码。只批准自己发起的命令。窗口展示程序名和凭据请求摘要，隐藏命令参数。默认只允许本次运行。明确选择 **解锁 8 小时** 后，同一用户的其他调用也可使用这个保险库。主密码验证成功后才会写入系统凭据缓存，不自动启用文件回退。
+
+同一保险库同时只显示一个窗口。等待的进程会复查缓存，单次授权不会放行其他请求。桌面授权和等待共用 60 秒，宿主启动超时也需预留相应时间。没有可用授权方式时返回 `vault_locked`，取消和超时分别返回 `prompt_cancelled` 和 `prompt_timeout`。错误写入 stderr，授权失败时不会启动子进程。可在独立终端运行 `allkey unlock` 后重试。
+
+#### 子进程与输出脱敏
+
 - **内存注入 + 4KB 有界滑动窗口防变形打码**：`allkey run` 在内存中按需解密指定钥匙直接注入子进程环境变量（不产生 `.env` 临时文件），并对子进程 `stdout` / `stderr` 施加固定 **4KB 有界滑动窗口**实时过滤（兼容跨块截断与 `\r` 进度条，恒定内存占用）。长度 ≥ 6 的密钥一旦以以下任意形态出现在输出中，都会被实时抹成 `[REDACTED:<NAME>]`：
   - 密钥原文（Plaintext）
   - 标准 Base64（含 `echo $KEY | base64` 带换行符版本）
@@ -329,7 +352,7 @@ allkey recovery
 | `allkey list [--preset <p>] [--json]` | AI 安全目录：仅输出名称、类型、Preset、备注与更新时间，零明文 |
 | `allkey presets [--json]` | 查看内置 8 大场景预设与标准变量名模板 |
 | `allkey rm <NAME> [--json]` | 从加密盒删除指定条目 |
-| `allkey run [-k <NAME> ...] [--preset <p> ...] [--all] -- <CMD> [ARGS...]` | AI 盲用执行：内存注入 + 4KB 滑动窗口防变形打码 |
+| `allkey run [--prompt <mode>] [--non-interactive] [-k <NAME> ...] [--preset <p> ...] [--all] -- <CMD> [ARGS...]` | AI 盲用执行：内存注入 + 4KB 滑动窗口防变形打码 |
 | `allkey apply [<preset>\|all] [--dry-run] [--yes] [--json]` | 按当前系统一键装配环境（真 TTY 人工确认、`.bak` 备份、`0600`/`0700`） |
 | `allkey sync [--dir <path> \| --git <repo> \| --ssh <user@host:path>] [--json]` | 点对点双向同步加密单文件 `vault.age` |
 | `allkey mcp` | 启动原生 MCP（stdio JSON-RPC 2.0）零明文工具服务 |

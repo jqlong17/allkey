@@ -48,6 +48,8 @@ pub struct CloudConfig {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct AllkeyConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud: Option<CloudConfig>,

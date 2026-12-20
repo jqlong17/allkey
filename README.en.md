@@ -257,6 +257,29 @@ Everything above gets you up and running in plain English. For security-minded d
 
 ### 2. Real-Time Anti-Encoding Redaction (`allkey run`) & Native `MCP`
 
+#### Unlocking after a session expires
+
+`run` checks existing credentials first. By default it requests a hidden master passphrase only when both stdin and stderr are terminals. For desktop IDEs, agents and stdio launchers, opt in per command or add `"prompt": "auto"` to your existing `~/.allkey/config.json`.
+
+```bash
+allkey run --prompt auto -k GITHUB_TOKEN -- gh repo list
+```
+
+| `--prompt` | Behavior when locked |
+|---|---|
+| `tty` (default) | Ask once only if stdin and stderr are terminals |
+| `auto` | Use the terminal when interactive, otherwise try a local desktop. SSH without an interactive terminal fails even with X11 forwarding |
+| `gui` | Require a local desktop. Refuse SSH and headless sessions |
+| `never` | Skip prompts for unattended jobs |
+
+`--non-interactive` takes precedence over `--prompt`, which overrides the config. When `CI` is set, both `auto` and `gui` skip prompts. The native `allkey mcp` server stays non-interactive. The terminal confirmation rules for `apply` are unchanged.
+
+macOS and Windows use native password fields. Linux requires a local graphical session and `pinentry-qt`, `pinentry-gnome3` or `pinentry-gtk-2` in `/usr/bin`. On Linux choose the scope first, then enter your master passphrase. Only approve commands you initiated. The dialog shows the program name and a summary of requested credentials. It omits command arguments. By default, authorization covers one run. Explicitly unlocking for **8 hours** lets other calls by the same user access this vault. Only a verified passphrase can enter the OS credential cache. File fallback stays disabled.
+
+Concurrent requests for the same vault share one dialog. Waiters recheck the cache and cannot reuse a one-time approval. Allow for a 60-second desktop prompt and queue timeout in your launcher's startup budget. If no prompt is available, `run` returns `vault_locked`. Cancellation and timeout return `prompt_cancelled` and `prompt_timeout`. On failure, allkey reports the error on stderr and leaves the child command unexecuted. You can run `allkey unlock` in a separate terminal and retry.
+
+#### Child process and redaction
+
 - **In-Memory Injection + 4KB Bounded Sliding-Window Redactor**: `allkey run` injects secrets directly into child environment variables (no `.env` files on disk) and streams `stdout`/`stderr` through a bounded **4KB sliding window** (chunk-boundary safe, `\r` progress-bar friendly, constant memory). Any secret of length ≥ 6 is scrubbed to `[REDACTED:<NAME>]` across all common encodings:
   - Raw plaintext
   - Standard Base64 (including trailing-newline `echo $KEY | base64`)
@@ -329,7 +352,7 @@ Trustworthy security tools must be upfront about both their strengths and their 
 | `allkey list [--preset <p>] [--json]` | AI-safe metadata catalog (zero plaintext) |
 | `allkey presets [--json]` | Show the 8 built-in credential presets & key templates |
 | `allkey rm <NAME> [--json]` | Remove an entry from the vault |
-| `allkey run [-k <NAME> ...] [--preset <p> ...] [--all] -- <CMD> [ARGS...]` | AI-blind execution: in-memory env injection + 4KB sliding-window redaction |
+| `allkey run [--prompt <mode>] [--non-interactive] [-k <NAME> ...] [--preset <p> ...] [--all] -- <CMD> [ARGS...]` | AI-blind execution: in-memory env injection + 4KB sliding-window redaction |
 | `allkey apply [<preset>\|all] [--dry-run] [--yes] [--json]` | Restore credentials for the current OS (real-TTY confirmation, `.bak` backup, `0600`/`0700`) |
 | `allkey sync [--dir <path> \| --git <repo> \| --ssh <user@host:path>] [--json]` | Peer-to-peer bidirectional sync for encrypted `vault.age` |
 | `allkey mcp` | Start native stdio JSON-RPC 2.0 MCP server (6 zero-plaintext tools) |
