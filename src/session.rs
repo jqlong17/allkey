@@ -579,23 +579,24 @@ fn store_linux_secret_tool(account: &str, passphrase: &str) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 fn load_linux_secret_tool(account: &str) -> Result<Option<Zeroizing<String>>> {
-    let out = Command::new("secret-tool")
-        .args(["lookup", "service", "allkey-vault", "account", account])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|e| AppError::io("secret-tool not available", e))?;
-    if !out.status.success() {
-        return Ok(None);
-    }
-    let mut s = String::from_utf8(out.stdout)
-        .map_err(|_| AppError::auth("Invalid UTF-8 returned from secret-tool"))?;
-    let trimmed = s.trim_end_matches(&['\r', '\n'][..]).to_string();
-    s.zeroize();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(Zeroizing::new(trimmed)))
+    // Unlike lookup, search without --unlock never requests a collection unlock.
+    let output = crate::prompt::linux::exchange(
+        Command::new("secret-tool")
+            .env("LC_ALL", "C")
+            .args(["search", "service", "allkey-vault", "account", account]),
+        "",
+        std::time::Instant::now() + std::time::Duration::from_secs(3),
+    )?;
+    Ok(secret_tool_password(&output).map(|p| Zeroizing::new(p.to_owned())))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn secret_tool_password(output: &[u8]) -> Option<&str> {
+    let (_, record) = std::str::from_utf8(output).ok()?.split_once('\n')?;
+    let value = record.strip_prefix("label = allkey vault session\nsecret = ")?;
+    // The secret is verbatim and can itself contain line breaks and field names.
+    let (password, _) = value.rsplit_once("\ncreated = ")?;
+    (!password.is_empty()).then_some(password)
 }
 
 #[cfg(target_os = "linux")]
@@ -843,6 +844,18 @@ fn load_windows_dpapi(vault_path: &Path) -> Result<Option<Zeroizing<String>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secret_tool_search_only_accepts_complete_unlocked_records() {
+        let header = "[/1]\nlabel = allkey vault session\n";
+        let dates = "created = 2026-01-01 00:00:00\nmodified = \n";
+        let pass = " 口令\ncreated = example\n ";
+        let output = format!("{header}secret = {pass}\n{dates}");
+        assert_eq!(secret_tool_password(output.as_bytes()), Some(pass));
+        assert_eq!(secret_tool_password(format!("{header}{dates}").as_bytes()), None);
+        assert_eq!(secret_tool_password(format!("{header}secret = a").as_bytes()), None);
+        assert_eq!(secret_tool_password(b"unstructured"), None);
+    }
 
     #[test]
     fn test_macos_keychain_hex_command_and_decode() {

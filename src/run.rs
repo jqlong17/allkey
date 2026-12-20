@@ -257,7 +257,7 @@ pub fn select_secrets(
 /// Execute a command with selected secrets injected into child env vars,
 /// while streaming & redacting stdout and stderr in real time.
 pub fn run_with_redaction(
-    vault: &VaultData,
+    vault: impl std::borrow::Borrow<VaultData>,
     keys: &[String],
     presets: &[String],
     all: bool,
@@ -269,7 +269,9 @@ pub fn run_with_redaction(
         ));
     }
 
-    let mut env_secrets = select_secrets(vault, keys, presets, all)?;
+    let mut env_secrets = select_secrets(vault.borrow(), keys, presets, all)?;
+    // The CLI gives us ownership. Release unrelated entries before starting a long-lived child.
+    drop(vault);
     let redactor = Arc::new(Redactor::from_env_map(&env_secrets));
 
     let mut cmd = Command::new(&command[0]);
@@ -294,6 +296,7 @@ pub fn run_with_redaction(
         AppError::command(format!("Failed to spawn '{}': {e}", command[0]))
     })?;
 
+    drop(cmd);
     let child_stdout = child.stdout.take();
     let child_stderr = child.stderr.take();
 
@@ -395,6 +398,34 @@ pub fn stream_redact_with_chunk_size<R: Read, W: Write>(
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[cfg(unix)]
+    #[test]
+    fn owned_vault_is_dropped_before_the_child_starts() {
+        struct TrackedVault(VaultData, std::path::PathBuf);
+        impl std::borrow::Borrow<VaultData> for TrackedVault {
+            fn borrow(&self) -> &VaultData {
+                &self.0
+            }
+        }
+        impl Drop for TrackedVault {
+            fn drop(&mut self) {
+                std::fs::write(&self.1, b"").unwrap();
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("dropped");
+        let command = [
+            "/bin/test".into(),
+            "-f".into(),
+            marker.display().to_string(),
+        ];
+        let vault = TrackedVault(VaultData::new(), marker);
+        assert_eq!(
+            run_with_redaction(vault, &[], &[], true, &command).unwrap(),
+            0
+        );
+    }
 
     #[test]
     fn test_encoded_variant_redaction() {

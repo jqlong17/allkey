@@ -21,7 +21,12 @@ pub(super) fn local_desktop() -> bool {
     status == 0 && flags & (GRAPHIC_ACCESS | REMOTE) == GRAPHIC_ACCESS
 }
 
-pub(super) fn ask(path: &Path, description: &str, deadline: Instant) -> Result<Answer> {
+pub(super) fn ask(
+    path: &Path,
+    description: &str,
+    enrolled: bool,
+    deadline: Instant,
+) -> Result<Answer> {
     if !local_desktop() {
         return Err(unavailable());
     }
@@ -29,61 +34,85 @@ pub(super) fn ask(path: &Path, description: &str, deadline: Instant) -> Result<A
     autoreleasepool(|_| {
         let app = NSApplication::sharedApplication(mtm);
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-        let alert = NSAlert::new(mtm);
-        alert.setMessageText(ns_string!("Unlock allkey to run this command"));
-        alert.setInformativeText(&NSString::from_str(description));
-        let field = NSSecureTextField::initWithFrame(
-            NSSecureTextField::alloc(mtm),
-            NSRect::new(NSPoint::ZERO, NSSize::new(310., 24.)),
-        );
-        field.setPlaceholderString(Some(ns_string!("Master passphrase")));
-        alert.setAccessoryView(Some(&field));
-        alert.addButtonWithTitle(ns_string!("Run"));
-        alert.addButtonWithTitle(ns_string!("Cancel"));
-        let enrolled = device_offered(path, deadline)?;
-        if enrolled {
-            alert.addButtonWithTitle(ns_string!("Verify with Mac"));
-        }
-        alert.setShowsSuppressionButton(true);
-        let remember = alert.suppressionButton().ok_or_else(unavailable)?;
-        remember.setTitle(ns_string!("Unlock this vault for 8 hours"));
-        remember.setState(0);
-        alert.window().setInitialFirstResponder(Some(&field));
-
-        let stop = RcBlock::new(|_| {
-            if let Some(mtm) = MainThreadMarker::new() {
-                NSApplication::sharedApplication(mtm).stopModalWithCode(NSModalResponseAbort);
+        let mut use_device = enrolled;
+        let mut share = false;
+        loop {
+            let alert = NSAlert::new(mtm);
+            alert.setMessageText(ns_string!("Authorize this command"));
+            let mut details = format!("{description}\n\n{SCOPE_NOTE}");
+            if !enrolled {
+                details.push_str(
+                    "\nTo set up Mac verification, run allkey device enroll in a terminal.",
+                );
             }
-        });
-        let seconds = deadline
-            .checked_duration_since(Instant::now())
-            .ok_or_else(timeout)?
-            .as_secs_f64();
-        // A default-mode timer would not fire inside the modal event loop.
-        let timer = unsafe {
-            let timer = NSTimer::timerWithTimeInterval_repeats_block(seconds, false, &stop);
-            NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSModalPanelRunLoopMode);
-            timer
-        };
-        #[allow(deprecated)]
-        app.activateIgnoringOtherApps(true);
-        let response = alert.runModal();
-        timer.invalidate();
-        let remember = remember.state() == NSControlStateValueOn;
-        let answer = if enrolled && response == NSAlertFirstButtonReturn + 2 {
-            field.setStringValue(ns_string!(""));
-            return device_answer(path, description, remember, deadline);
-        } else if response == NSAlertFirstButtonReturn {
-            Ok(Answer {
-                password: Zeroizing::new(field.stringValue().to_string()),
-                remember,
-            })
-        } else if Instant::now() >= deadline {
-            Err(timeout())
-        } else {
-            Err(cancelled())
-        };
-        field.setStringValue(ns_string!(""));
-        answer
+            alert.setInformativeText(&NSString::from_str(&details));
+            let field = if use_device {
+                alert.addButtonWithTitle(ns_string!("Verify with Mac"));
+                alert.addButtonWithTitle(ns_string!("Cancel"));
+                alert.addButtonWithTitle(ns_string!("Use Master Passphrase…"));
+                None
+            } else {
+                let input = NSSecureTextField::initWithFrame(
+                    NSSecureTextField::alloc(mtm),
+                    NSRect::new(NSPoint::ZERO, NSSize::new(340., 24.)),
+                );
+                input.setPlaceholderString(Some(ns_string!("Master passphrase")));
+                alert.setAccessoryView(Some(&input));
+                alert.addButtonWithTitle(ns_string!("Run"));
+                alert.addButtonWithTitle(ns_string!("Cancel"));
+                alert.window().setInitialFirstResponder(Some(&input));
+                Some(input)
+            };
+            alert.setShowsSuppressionButton(true);
+            let remember = alert.suppressionButton().ok_or_else(unavailable)?;
+            remember.setTitle(&NSString::from_str(&format!(
+                "Share this vault for {SHARED_MINUTES} minutes"
+            )));
+            remember.setState(if share { NSControlStateValueOn } else { 0 });
+
+            let stop = RcBlock::new(|_| {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    NSApplication::sharedApplication(mtm).stopModalWithCode(NSModalResponseAbort);
+                }
+            });
+            let seconds = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or_else(timeout)?
+                .as_secs_f64();
+            // A default-mode timer would not fire inside the modal event loop.
+            let timer = unsafe {
+                let timer = NSTimer::timerWithTimeInterval_repeats_block(seconds, false, &stop);
+                NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSModalPanelRunLoopMode);
+                timer
+            };
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+            let response = alert.runModal();
+            timer.invalidate();
+            share = remember.state() == NSControlStateValueOn;
+            if use_device && response == NSAlertFirstButtonReturn + 2 {
+                use_device = false;
+                continue;
+            }
+            if response != NSAlertFirstButtonReturn {
+                if let Some(field) = field {
+                    field.setStringValue(ns_string!(""));
+                }
+                return Err(if Instant::now() >= deadline {
+                    timeout()
+                } else {
+                    cancelled()
+                });
+            }
+            if let Some(field) = field {
+                let password = Zeroizing::new(field.stringValue().to_string());
+                field.setStringValue(ns_string!(""));
+                return Ok(Answer {
+                    password,
+                    remember: share,
+                });
+            }
+            return device_answer(path, description, share, deadline);
+        }
     })
 }

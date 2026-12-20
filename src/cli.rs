@@ -249,10 +249,10 @@ pub enum Commands {
     },
     /// AI-blind execution: inject decrypted secrets into child env & redact stdout/stderr in real time
     Run {
-        /// Locked vault prompt (default: tty). Auto uses a local desktop when stdin or stderr is piped
+        /// Locked vault prompt (default: tty). Auto prefers a local enrolled device, then a TTY or desktop
         #[arg(long, value_enum)]
         prompt: Option<PromptMode>,
-        /// Never prompt for the master passphrase, even when stdin and stderr are terminals
+        /// Skip interactive authorization, even with a terminal or an enrolled device
         #[arg(long)]
         non_interactive: bool,
         /// Specific secret key name(s) to inject (repeatable)
@@ -999,7 +999,7 @@ pub fn execute(cli: Cli) -> Result<i32> {
             let program = command.first().ok_or_else(|| AppError::invalid_input("Missing command"))?;
             let mode = PromptMode::resolve(non_interactive, prompt)?;
             let vault = load_for_run(&vault_path, mode, program, &keys, &presets, all)?;
-            run_with_redaction(&vault, &keys, &presets, all, &command)
+            run_with_redaction(vault, &keys, &presets, all, &command)
         }
 
         Commands::Apply {

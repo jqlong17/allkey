@@ -84,6 +84,15 @@ pub(crate) fn unlock(path: &Path, reason: &str) -> Result<Zeroizing<String>> {
     native::unlock(&vault_account_id(path), reason)
 }
 
+#[cfg(windows)]
+pub(crate) fn unlock_for_window(
+    path: &Path,
+    reason: &str,
+    hwnd: usize,
+) -> Result<Zeroizing<String>> {
+    native::unlock_for_window(&vault_account_id(path), reason, hwnd)
+}
+
 #[test]
 fn device_output_requires_valid_nonempty_utf8_within_bounds() {
     assert!(decode_password(b"", 0).is_err());

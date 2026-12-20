@@ -4,7 +4,7 @@ use crate::error::{AppError, Result};
 use crate::paths::{cache_dir, ensure_dir_secure, load_config};
 use crate::session::{
     available_passphrase, load_cached_passphrase, prompt_passphrase, store_passphrase,
-    vault_account_id, vault_locked, DEFAULT_TTL_SECS,
+    vault_account_id, vault_locked,
 };
 use crate::vault::{load_vault, VaultData};
 use clap::ValueEnum;
@@ -22,11 +22,14 @@ mod windows;
 #[cfg(windows)]
 use windows as desktop;
 #[cfg(any(target_os = "linux", all(test, unix)))]
-mod linux;
+pub(crate) mod linux;
 #[cfg(target_os = "linux")]
 use linux as desktop;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
+const SHARED_MINUTES: u64 = 15;
+const SCOPE_NOTE: &str =
+    "Run once by default. Sharing unlocks the whole vault for other commands by this OS user.";
 
 #[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
 pub enum PromptMode {
@@ -52,10 +55,11 @@ impl PromptMode {
         }
     }
 
-    fn route(self, tty: bool, remote: bool, ci: bool) -> Self {
+    fn route(self, tty: bool, remote: bool, ci: bool, enrolled: bool) -> Self {
         match self {
             Self::Never => Self::Never,
             Self::Auto | Self::Gui if ci => Self::Never,
+            Self::Auto if !remote && enrolled => Self::Gui,
             Self::Auto | Self::Tty if tty => Self::Tty,
             Self::Auto | Self::Gui if !remote => Self::Gui,
             _ => Self::Never,
@@ -96,11 +100,19 @@ pub(crate) fn load_for_run(
     }
 
     // A piped child may still have a controlling terminal. Never open it on a pipe.
-    match mode.route(
-        is_interactive_tty(),
-        remote_session(),
-        std::env::var_os("CI").is_some(),
-    ) {
+    let remote = remote_session();
+    let ci = std::env::var_os("CI").is_some();
+    let deadline = Instant::now() + TIMEOUT;
+    #[cfg(any(target_os = "macos", windows))]
+    let enrolled = matches!(mode, PromptMode::Auto | PromptMode::Gui)
+        && !remote
+        && !ci
+        && path.is_file()
+        && desktop::local_desktop()
+        && device_offered(path, deadline)?;
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let enrolled = false;
+    match mode.route(is_interactive_tty(), remote, ci, enrolled) {
         PromptMode::Tty => load_vault(path, &prompt_passphrase("Master passphrase: ")?),
         PromptMode::Gui => {
             if !path.is_file() {
@@ -108,8 +120,7 @@ pub(crate) fn load_for_run(
                     "Vault not found. Run `allkey init` first.",
                 ));
             }
-            let description = request_description(program, keys, presets, all);
-            let deadline = Instant::now() + TIMEOUT;
+            let description = request_description(path, program, keys, presets, all);
             let (_lock, waited) = vault_prompt_lock(path, deadline)?;
             if let Some(password) = load_cached_passphrase(path)? {
                 return load_vault(path, &password);
@@ -118,7 +129,7 @@ pub(crate) fn load_for_run(
             if waited {
                 return Err(vault_locked());
             }
-            let answer = desktop::ask(path, &description, deadline)?;
+            let answer = desktop::ask(path, &description, enrolled, deadline)?;
             if Instant::now() >= deadline {
                 return Err(timeout());
             }
@@ -127,7 +138,7 @@ pub(crate) fn load_for_run(
             }
             let vault = load_vault(path, &answer.password)?;
             if answer.remember {
-                store_passphrase(path, &answer.password, DEFAULT_TTL_SECS, false)?;
+                store_passphrase(path, &answer.password, SHARED_MINUTES * 60, false)?;
             }
             Ok(vault)
         }
@@ -168,19 +179,23 @@ fn device_offered(path: &Path, deadline: Instant) -> Result<bool> {
     })
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, test))]
+fn device_reason(description: &str, remember: bool) -> String {
+    if remember {
+        format!("Share this vault for {SHARED_MINUTES} minutes with other commands by this OS user\n{description}")
+    } else {
+        format!("Run once\n{description}")
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn device_answer(
     path: &Path,
     description: &str,
     remember: bool,
     deadline: Instant,
 ) -> Result<Answer> {
-    let scope = if remember {
-        "Unlock allkey for 8 hours"
-    } else {
-        "Run once with allkey"
-    };
-    let reason = format!("{scope}\n{description}");
+    let reason = device_reason(description, remember);
     let vault = path.to_owned();
     let password = wait_for_device(deadline, move || crate::device::unlock(&vault, &reason))?;
     Ok(Answer { password, remember })
@@ -252,7 +267,13 @@ fn lock_prompt(path: &Path, deadline: Instant) -> Result<(File, bool)> {
     }
 }
 
-fn request_description(program: &str, keys: &[String], presets: &[String], all: bool) -> String {
+fn request_description(
+    path: &Path,
+    program: &str,
+    keys: &[String],
+    presets: &[String],
+    all: bool,
+) -> String {
     // Keep untrusted labels out of markup, control sequences and pinentry commands.
     fn label(text: &str) -> String {
         let mut safe: String = text
@@ -275,7 +296,8 @@ fn request_description(program: &str, keys: &[String], presets: &[String], all: 
         .file_name()
         .and_then(|p| p.to_str())
         .unwrap_or("?");
-    let mut description = format!("Program: {}\n", label(name));
+    let vault = path.file_name().and_then(|p| p.to_str()).unwrap_or("?");
+    let mut description = format!("Program: {}\nVault: {}\n", label(name), label(vault));
     if all {
         description.push_str("Requests ALL key-value secrets");
     } else {
@@ -296,7 +318,7 @@ fn request_description(program: &str, keys: &[String], presets: &[String], all: 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod desktop {
     use super::*;
-    pub(super) fn ask(_: &Path, _: &str, _: Instant) -> Result<Answer> {
+    pub(super) fn ask(_: &Path, _: &str, _: bool, _: Instant) -> Result<Answer> {
         Err(unavailable())
     }
 }
@@ -310,16 +332,19 @@ mod tests {
     fn routes_only_interactive_terminals_or_opted_in_local_desktops() {
         for remote in [true, false] {
             for tty in [true, false] {
-                assert_eq!(Never.route(tty, remote, false), Never);
-                assert_eq!(Tty.route(tty, remote, false), if tty { Tty } else { Never });
-                assert_eq!(Auto.route(tty, remote, true), Never);
-                assert_eq!(Gui.route(tty, remote, true), Never);
+                assert_eq!(Never.route(tty, remote, false, false), Never);
                 assert_eq!(
-                    Gui.route(tty, remote, false),
+                    Tty.route(tty, remote, false, false),
+                    if tty { Tty } else { Never }
+                );
+                assert_eq!(Auto.route(tty, remote, true, false), Never);
+                assert_eq!(Gui.route(tty, remote, true, false), Never);
+                assert_eq!(
+                    Gui.route(tty, remote, false, false),
                     if remote { Never } else { Gui }
                 );
                 assert_eq!(
-                    Auto.route(tty, remote, false),
+                    Auto.route(tty, remote, false, false),
                     if tty {
                         Tty
                     } else if remote {
@@ -334,8 +359,30 @@ mod tests {
     }
 
     #[test]
+    fn enrollment_only_changes_auto_on_a_local_desktop() {
+        for tty in [false, true] {
+            assert_eq!(Auto.route(tty, false, false, true), Gui);
+            assert_eq!(
+                Auto.route(tty, true, false, true),
+                if tty { Tty } else { Never }
+            );
+            assert_eq!(Gui.route(tty, true, false, true), Never);
+            assert_eq!(
+                Tty.route(tty, false, false, true),
+                if tty { Tty } else { Never }
+            );
+            assert_eq!(Never.route(tty, false, false, true), Never);
+            assert_eq!(Auto.route(tty, false, true, true), Never);
+            assert_eq!(Gui.route(tty, false, true, true), Never);
+        }
+        assert!(device_reason("tool", false).contains("Run once"));
+        assert!(device_reason("tool", true).contains("15 minutes"));
+    }
+
+    #[test]
     fn description_excludes_paths_and_escapes_untrusted_labels() {
         let text = request_description(
+            Path::new("/private/example/demo.age"),
             "/private/example/tool",
             &["API_KEY".into()],
             &["ai\nGETPIN%0a".into()],
@@ -343,9 +390,12 @@ mod tests {
         );
         assert_eq!(
             text,
-            "Program: tool\nRequests: API_KEY, preset ai?GETPIN?0a"
+            "Program: tool\nVault: demo.age\nRequests: API_KEY, preset ai?GETPIN?0a"
         );
-        assert!(request_description("tool", &[], &[], true).contains("ALL key-value secrets"));
+        assert!(
+            request_description(Path::new("demo.age"), "tool", &[], &[], true)
+                .contains("ALL key-value secrets")
+        );
     }
 
     #[test]

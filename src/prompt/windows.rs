@@ -8,7 +8,7 @@ use windows_sys::{
         System::{RemoteDesktop::*, StationsAndDesktops::*},
         UI::{
             Controls::{IsDlgButtonChecked, BST_CHECKED, EM_SETLIMITTEXT},
-            Input::KeyboardAndMouse::SetFocus,
+            Input::KeyboardAndMouse::{EnableWindow, SetFocus},
             WindowsAndMessaging::*,
         },
     },
@@ -16,7 +16,8 @@ use windows_sys::{
 
 const PASSWORD: i32 = 10;
 const REMEMBER: i32 = 11;
-const DEVICE: i32 = 12;
+const SWITCH: i32 = 12;
+const PASSWORD_LABEL: i32 = 13;
 const TIMED_OUT: isize = 3;
 
 // The three zero WORDs specify default menu, window class and empty title.
@@ -27,11 +28,44 @@ struct DialogTemplate {
 }
 
 struct Dialog {
-    description: Vec<u16>,
+    vault: std::path::PathBuf,
+    description: String,
     input: Zeroizing<Vec<u16>>,
     remember: bool,
-    enrolled: bool,
-    timeout_ms: u32,
+    use_device: bool,
+    deadline: Instant,
+    verification: Option<std::thread::JoinHandle<Result<Zeroizing<String>>>>,
+}
+
+unsafe fn local_session() -> bool {
+    for (kind, size, expected) in [
+        (
+            WTSConnectState,
+            size_of::<WTS_CONNECTSTATE_CLASS>(),
+            WTSActive as u32,
+        ),
+        (WTSClientProtocolType, size_of::<u16>(), 0), // physical console
+    ] {
+        let mut data = null_mut();
+        let mut bytes = 0;
+        if WTSQuerySessionInformationW(null_mut(), WTS_CURRENT_SESSION, kind, &mut data, &mut bytes)
+            == 0
+            || data.is_null()
+        {
+            return false;
+        }
+        let matches = bytes as usize == size
+            && if kind == WTSConnectState {
+                *data.cast::<u32>() == expected
+            } else {
+                u32::from(*data) == expected
+            };
+        WTSFreeMemory(data.cast());
+        if !matches {
+            return false;
+        }
+    }
+    true
 }
 
 pub(super) fn local_desktop() -> bool {
@@ -46,62 +80,47 @@ pub(super) fn local_desktop() -> bool {
                 null_mut(),
             ) == 0
             || flags.dwFlags & WSF_VISIBLE as u32 == 0
+            || !local_session()
         {
             return false;
         }
-        let mut state = null_mut();
-        let mut bytes = 0;
-        if WTSQuerySessionInformationW(
-            null_mut(),
-            WTS_CURRENT_SESSION,
-            WTSConnectState,
-            &mut state,
-            &mut bytes,
-        ) == 0
-        {
-            return false;
-        }
-        let active = bytes as usize == size_of::<WTS_CONNECTSTATE_CLASS>()
-            && !state.is_null()
-            && *state.cast::<WTS_CONNECTSTATE_CLASS>() == WTSActive;
-        WTSFreeMemory(state.cast());
         let desktop = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
         if desktop.is_null() {
             return false;
         }
         CloseDesktop(desktop);
-        active
+        true
     }
 }
 
-pub(super) fn ask(path: &Path, description: &str, deadline: Instant) -> Result<Answer> {
+pub(super) fn ask(
+    path: &Path,
+    description: &str,
+    enrolled: bool,
+    deadline: Instant,
+) -> Result<Answer> {
     if !local_desktop() {
         return Err(unavailable());
     }
     let template = DialogTemplate {
         header: DLGTEMPLATE {
             style: WS_POPUP | WS_CAPTION | WS_SYSMENU | (DS_MODALFRAME | DS_CENTER) as u32,
-            cx: 260,
-            cy: 145,
+            cx: 308,
+            cy: 210,
             ..Default::default()
         },
         defaults: [0; 3],
     };
     let mut dialog = Dialog {
-        description: description
-            .replace('\n', "\r\n")
-            .encode_utf16()
-            .chain([0])
-            .collect(),
+        vault: path.to_owned(),
+        description: description.to_owned(),
         input: Zeroizing::new(vec![0; 4097]),
         remember: false,
-        enrolled: device_offered(path, deadline)?,
-        timeout_ms: deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis()
-            .max(1) as u32,
+        use_device: enrolled,
+        deadline,
+        verification: None,
     };
-    // DialogBox is synchronous. The template and dialog state live through the last callback.
+    // DialogBox pumps messages while Hello uses this window as its parent.
     let response = unsafe {
         DialogBoxIndirectParamW(
             null_mut(),
@@ -114,43 +133,68 @@ pub(super) fn ask(path: &Path, description: &str, deadline: Instant) -> Result<A
     match response {
         TIMED_OUT => Err(timeout()),
         2 => Err(cancelled()),
-        n if dialog.enrolled && n == DEVICE as isize => {
-            device_answer(path, description, dialog.remember, deadline)
+        1 => {
+            let password = if let Some(worker) = dialog.verification {
+                worker.join().map_err(|_| unavailable())??
+            } else {
+                Zeroizing::new(
+                    String::from_utf16(&dialog.input)
+                        .map_err(|_| AppError::invalid_input("Invalid passphrase encoding"))?,
+                )
+            };
+            Ok(Answer {
+                password,
+                remember: dialog.remember,
+            })
         }
-        1 => Ok(Answer {
-            password: Zeroizing::new(
-                String::from_utf16(&dialog.input)
-                    .map_err(|_| AppError::invalid_input("Invalid passphrase encoding"))?,
-            ),
-            remember: dialog.remember,
-        }),
         _ => Err(unavailable()),
     }
 }
 
 unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Dialog;
+    if msg != WM_INITDIALOG && ptr.is_null() {
+        return 0;
+    }
     match msg {
         WM_INITDIALOG => {
             let dialog = &*(lp as *const Dialog);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, lp);
-            SetWindowTextW(hwnd, w!("Unlock allkey to run this command"));
+            SetWindowTextW(hwnd, w!("Authorize this command"));
+            let mut details = dialog.description.replace('\n', "\r\n");
+            if !dialog.use_device {
+                details
+                    .push_str("\r\nSet up Windows Hello with allkey device enroll in a terminal.");
+            }
+            let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
+            let details = wide(&details);
+            let note = wide(SCOPE_NOTE);
+            let share = wide(&format!("&Share this vault for {SHARED_MINUTES} minutes"));
+            let primary = if dialog.use_device {
+                w!("Windows &Hello")
+            } else {
+                w!("&Run")
+            };
             let edit_style = WS_TABSTOP | WS_BORDER | (ES_PASSWORD | ES_AUTOHSCROLL) as u32;
             let remember_style = WS_TABSTOP | BS_AUTOCHECKBOX as u32;
             let default_style = WS_TABSTOP | BS_DEFPUSHBUTTON as u32;
             #[rustfmt::skip]
             let controls = [
-                (w!("STATIC"), dialog.description.as_ptr(), 0, 0, 10, 9, 240, 48),
-                (w!("STATIC"), w!("&Master passphrase"), 0, 0, 10, 60, 240, 10),
-                (w!("EDIT"), w!(""), PASSWORD, edit_style, 10, 73, 240, 15),
-                (w!("BUTTON"), w!("Unlock this vault for &8 hours"), REMEMBER, remember_style, 10, 94, 240, 14),
-                (w!("BUTTON"), w!("Windows &Hello"), DEVICE, WS_TABSTOP, 10, 118, 110, 17),
-                (w!("BUTTON"), w!("&Run"), IDOK, default_style, 142, 118, 50, 17),
-                (w!("BUTTON"), w!("Cancel"), IDCANCEL, WS_TABSTOP, 200, 118, 50, 17),
+                (w!("STATIC"), details.as_ptr(), 0, 0, 10, 9, 288, 74),
+                (w!("STATIC"), w!("&Master passphrase"), PASSWORD_LABEL, 0, 10, 86, 288, 10),
+                (w!("EDIT"), w!(""), PASSWORD, edit_style, 10, 99, 288, 15),
+                (w!("BUTTON"), w!("Use &Master Passphrase"), SWITCH, WS_TABSTOP, 10, 92, 120, 18),
+                (w!("BUTTON"), share.as_ptr(), REMEMBER, remember_style, 10, 122, 288, 14),
+                (w!("STATIC"), note.as_ptr(), 0, 0, 10, 139, 288, 34),
+                (w!("BUTTON"), primary, IDOK, default_style, 134, 180, 106, 18),
+                (w!("BUTTON"), w!("Cancel"), IDCANCEL, WS_TABSTOP, 248, 180, 50, 18),
             ];
             for (class, text, id, style, x, y, width, height) in controls {
-                if id == DEVICE && !dialog.enrolled {
-                    continue;
-                }
+                let hidden = if dialog.use_device {
+                    id == PASSWORD || id == PASSWORD_LABEL
+                } else {
+                    id == SWITCH
+                };
                 let mut rect = RECT {
                     left: x,
                     top: y,
@@ -162,7 +206,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     0,
                     class,
                     text,
-                    style | WS_VISIBLE | WS_CHILD,
+                    style | WS_CHILD | if hidden { 0 } else { WS_VISIBLE },
                     rect.left,
                     rect.top,
                     rect.right,
@@ -183,11 +227,23 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     0,
                 );
             }
-            let edit = GetDlgItem(hwnd, PASSWORD);
-            SendMessageW(edit, EM_SETLIMITTEXT, dialog.input.len() - 1, 0);
+            SendMessageW(
+                GetDlgItem(hwnd, PASSWORD),
+                EM_SETLIMITTEXT,
+                dialog.input.len() - 1,
+                0,
+            );
             SendMessageW(hwnd, DM_SETDEFID, IDOK as usize, 0);
-            SetFocus(edit);
-            if SetTimer(hwnd, 1, dialog.timeout_ms, None) == 0 {
+            SetFocus(GetDlgItem(
+                hwnd,
+                if dialog.use_device { IDOK } else { PASSWORD },
+            ));
+            let ms = dialog
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .max(1) as u32;
+            if SetTimer(hwnd, 1, ms, None) == 0 {
                 EndDialog(hwnd, -1);
             }
             return 0;
@@ -195,28 +251,61 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_TIMER if wp == 1 => {
             EndDialog(hwnd, TIMED_OUT);
         }
-        WM_COMMAND if wp == IDOK as usize || wp == DEVICE as usize => {
-            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Dialog;
-            if ptr.is_null() {
-                EndDialog(hwnd, -1);
-                return 1;
+        WM_TIMER if wp == 2 => {
+            if (*ptr)
+                .verification
+                .as_ref()
+                .is_some_and(|worker| worker.is_finished())
+            {
+                EndDialog(hwnd, IDOK as isize);
             }
+        }
+        WM_COMMAND if wp == SWITCH as usize && (*ptr).verification.is_none() => {
+            (*ptr).use_device = false;
+            ShowWindow(GetDlgItem(hwnd, SWITCH), SW_HIDE);
+            ShowWindow(GetDlgItem(hwnd, PASSWORD_LABEL), SW_SHOW);
+            ShowWindow(GetDlgItem(hwnd, PASSWORD), SW_SHOW);
+            SetDlgItemTextW(hwnd, IDOK, w!("&Run"));
+            SetFocus(GetDlgItem(hwnd, PASSWORD));
+        }
+        WM_COMMAND if wp == IDOK as usize && (*ptr).verification.is_none() => {
             let dialog = &mut *ptr;
             dialog.remember = IsDlgButtonChecked(hwnd, REMEMBER) == BST_CHECKED;
-            if wp == DEVICE as usize {
+            if dialog.use_device {
+                let reason = device_reason(&dialog.description, dialog.remember);
+                let path = dialog.vault.clone();
+                let parent = hwnd as usize;
+                let deadline = dialog.deadline;
+                if SetTimer(hwnd, 2, 50, None) == 0 {
+                    EndDialog(hwnd, -1);
+                    return 1;
+                }
+                dialog.verification = std::thread::Builder::new()
+                    .spawn(move || {
+                        if Instant::now() >= deadline {
+                            return Err(timeout());
+                        }
+                        crate::device::unlock_for_window(&path, &reason, parent)
+                    })
+                    .ok();
+                if dialog.verification.is_none() {
+                    EndDialog(hwnd, -1);
+                    return 1;
+                }
+                for id in [IDOK, SWITCH, REMEMBER] {
+                    EnableWindow(GetDlgItem(hwnd, id), 0);
+                }
+            } else {
+                let n = GetDlgItemTextW(
+                    hwnd,
+                    PASSWORD,
+                    dialog.input.as_mut_ptr(),
+                    dialog.input.len() as i32,
+                );
+                dialog.input.truncate(n as usize);
                 SetDlgItemTextW(hwnd, PASSWORD, w!(""));
-                EndDialog(hwnd, DEVICE as isize);
-                return 1;
+                EndDialog(hwnd, IDOK as isize);
             }
-            let n = GetDlgItemTextW(
-                hwnd,
-                PASSWORD,
-                dialog.input.as_mut_ptr(),
-                dialog.input.len() as i32,
-            );
-            dialog.input.truncate(n as usize);
-            SetDlgItemTextW(hwnd, PASSWORD, w!(""));
-            EndDialog(hwnd, IDOK as isize);
         }
         WM_COMMAND if wp == IDCANCEL as usize => {
             EndDialog(hwnd, IDCANCEL as isize);

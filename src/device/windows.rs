@@ -136,13 +136,27 @@ impl Handle {
         Ok(())
     }
 
-    fn decrypt(&self, ciphertext: &[u8; BLOCK], reason: &str) -> Result<Zeroizing<String>> {
+    fn decrypt(
+        &self,
+        ciphertext: &[u8; BLOCK],
+        reason: &str,
+        parent: usize,
+    ) -> Result<Zeroizing<String>> {
         self.verify_policy()?;
         let reason = wide(reason);
         self.set(NCRYPT_PIN_CACHE_IS_GESTURE_REQUIRED_PROPERTY, 1)?;
         let mut plain = Zeroizing::new([0; BLOCK]);
         let mut size = 0;
         unsafe {
+            if parent != 0 {
+                check(NCryptSetProperty(
+                    self.0,
+                    NCRYPT_WINDOW_HANDLE_PROPERTY,
+                    from_ref(&parent).cast(),
+                    size_of::<usize>() as u32,
+                    0,
+                ))?;
+            }
             check(NCryptSetProperty(
                 self.0,
                 NCRYPT_USE_CONTEXT_PROPERTY,
@@ -252,6 +266,7 @@ fn seal(account: &str, key: &Handle, password: &str) -> Result<()> {
             .decrypt(
                 &ciphertext,
                 "Enable device unlock for this allkey vault until revoked",
+                0,
             )?
             .as_str()
             != password
@@ -274,12 +289,20 @@ fn seal(account: &str, key: &Handle, password: &str) -> Result<()> {
 }
 
 pub(super) fn unlock(account: &str, reason: &str) -> Result<Zeroizing<String>> {
+    unlock_for_window(account, reason, 0)
+}
+
+pub(super) fn unlock_for_window(
+    account: &str,
+    reason: &str,
+    parent: usize,
+) -> Result<Zeroizing<String>> {
     let ciphertext = read(account)?.ok_or_else(unavailable)?;
     let provider = Handle::provider()?;
     let key = provider
         .open(&key_name(account)?)?
         .ok_or_else(unavailable)?;
-    key.decrypt(&ciphertext, reason)
+    key.decrypt(&ciphertext, reason, parent)
 }
 
 pub(super) fn revoke(account: &str) -> Result<()> {

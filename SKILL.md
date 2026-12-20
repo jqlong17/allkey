@@ -57,11 +57,11 @@ allkey run --preset ai -- python scripts/evaluate.py
 allkey run -k GITHUB_TOKEN --preset pkg -- npm publish
 ```
 
-For a user-approved desktop workflow, use `allkey run --prompt auto` to let the user unlock locally after expiry. The master passphrase stays out of chat and the child's stdin. An interactive SSH terminal uses hidden CLI input. A piped SSH call cannot open a desktop dialog. Desktop prompts default to one run, with an optional shared 8-hour unlock. Allow 60 seconds for approval. Respect cancellation and timeout without retrying automatically.
+For a user-approved local desktop workflow, `allkey run --prompt auto` prefers Mac verification or Windows Hello for an enrolled vault after expiry. Otherwise it uses hidden terminal input or a desktop passphrase dialog for piped calls. SSH requires an interactive terminal. Never request the master passphrase in chat or consume piped stdin. Allow 60 seconds for approval. Respect cancellation and timeout without automatic retries.
 
-For an enrolled vault, the user can select device verification in the same desktop dialog. Keep enrollment and revocation under the user's control in their local terminal. `allkey lock` clears only the session. `allkey device revoke` removes only the local binding.
+Leave device enrollment, revocation and the sharing choice to the user. Desktop approval covers one run by default. Sharing gives other calls by that OS user access to the entire vault for 15 minutes. `allkey lock` clears the session. `allkey device revoke` removes the binding.
 
-Use `--non-interactive` for unattended launchers, including those with a PTY. It overrides any prompt configuration. If the vault is locked, surface `vault_locked` and ask the user to run `allkey unlock` locally. Native MCP tools never open an allkey prompt.
+Use `--non-interactive` for unattended launchers, including those with a PTY. It overrides prompt configuration. Surface `vault_locked` and ask the user to unlock locally. Expiry does not invalidate an already running child's environment. Native MCP tools never open an allkey prompt. See the [authorization guide](./AUTHORIZATION.md#english).
 
 > Run only trusted tools/scripts under `allkey run`. Do not run `env`, `printenv`, `echo $SECRET`, or inspection commands on injected secrets.
 
