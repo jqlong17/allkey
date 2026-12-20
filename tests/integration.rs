@@ -352,6 +352,7 @@ fn test_cli_end_to_end_zero_leak_run_redaction_apply_sync_and_session() {
             .env_remove("ALLKEY_PASSPHRASE")
             .args([
                 "run",
+                "--non-interactive",
                 "--preset",
                 "ai",
                 "-k",
@@ -371,6 +372,7 @@ fn test_cli_end_to_end_zero_leak_run_redaction_apply_sync_and_session() {
             .env_remove("ALLKEY_PASSPHRASE")
             .args([
                 "run",
+                "--non-interactive",
                 "--preset",
                 "ai",
                 "-k",
@@ -925,6 +927,19 @@ fn test_init_auto_unlock_and_no_unlock() {
     assert!(out.status.success());
     let init_no_json: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(init_no_json["unlocked"], false);
+
+    // A stdio server can inherit its host's controlling terminal even with piped stdin.
+    let out = allkey_bin()
+        .env("ALLKEY_HOME", &home_no)
+        .env("ALLKEY_DISABLE_KEYRING", "1")
+        .env_remove("ALLKEY_PASSPHRASE")
+        .args(["run", "--all", "--", "must-not-start"])
+        .stdin(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("vault_locked"));
 
     // MCP `allkey_list` (which does not prompt) sees vault_locked
     let resp = handle_mcp_request(

@@ -226,6 +226,9 @@ pub enum Commands {
     },
     /// AI-blind execution: inject decrypted secrets into child env & redact stdout/stderr in real time
     Run {
+        /// Never prompt for the master passphrase, even when stdin and stderr are terminals
+        #[arg(long)]
+        non_interactive: bool,
         /// Specific secret key name(s) to inject (repeatable)
         #[arg(short = 'k', long = "key")]
         keys: Vec<String>,
@@ -920,6 +923,7 @@ pub fn execute(cli: Cli) -> Result<i32> {
         }
 
         Commands::Run {
+            non_interactive,
             keys,
             presets,
             all,
@@ -930,7 +934,9 @@ pub fn execute(cli: Cli) -> Result<i32> {
                     "Specify at least one of -k <NAME>, --preset <PRESET>, or --all",
                 ));
             }
-            let passphrase = resolve_passphrase(&vault_path, true)?;
+            // A piped child can still open its parent's controlling terminal via /dev/tty.
+            let allow_prompt = !non_interactive && is_interactive_tty();
+            let passphrase = resolve_passphrase(&vault_path, allow_prompt)?;
             let vault = load_vault(&vault_path, &passphrase)?;
             run_with_redaction(&vault, &keys, &presets, all, &command)
         }

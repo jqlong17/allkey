@@ -257,6 +257,8 @@ mkdir -p ~/.codex/skills/allkey && curl -fsSL https://raw.githubusercontent.com/
 
 ### 2. AI 盲用实时消音打码（`allkey run`）与原生 `MCP`
 
+`allkey run` 仅在标准输入和标准错误都连接终端时才会询问主密码。后台服务和 MCP 启动命令可用 `allkey run --non-interactive` 明确禁止询问。若没有可用的解锁凭据，命令将返回 `vault_locked`，不会启动子进程。请先在独立终端运行 `allkey unlock`，再重试。
+
 - **内存注入 + 4KB 有界滑动窗口防变形打码**：`allkey run` 在内存中按需解密指定钥匙直接注入子进程环境变量（不产生 `.env` 临时文件），并对子进程 `stdout` / `stderr` 施加固定 **4KB 有界滑动窗口**实时过滤（兼容跨块截断与 `\r` 进度条，恒定内存占用）。长度 ≥ 6 的密钥一旦以以下任意形态出现在输出中，都会被实时抹成 `[REDACTED:<NAME>]`：
   - 密钥原文（Plaintext）
   - 标准 Base64（含 `echo $KEY | base64` 带换行符版本）
@@ -329,7 +331,7 @@ allkey recovery
 | `allkey list [--preset <p>] [--json]` | AI 安全目录：仅输出名称、类型、Preset、备注与更新时间，零明文 |
 | `allkey presets [--json]` | 查看内置 8 大场景预设与标准变量名模板 |
 | `allkey rm <NAME> [--json]` | 从加密盒删除指定条目 |
-| `allkey run [-k <NAME> ...] [--preset <p> ...] [--all] -- <CMD> [ARGS...]` | AI 盲用执行：内存注入 + 4KB 滑动窗口防变形打码 |
+| `allkey run [--non-interactive] [-k <NAME> ...] [--preset <p> ...] [--all] -- <CMD> [ARGS...]` | AI 盲用执行：内存注入 + 4KB 滑动窗口防变形打码 |
 | `allkey apply [<preset>\|all] [--dry-run] [--yes] [--json]` | 按当前系统一键装配环境（真 TTY 人工确认、`.bak` 备份、`0600`/`0700`） |
 | `allkey sync [--dir <path> \| --git <repo> \| --ssh <user@host:path>] [--json]` | 点对点双向同步加密单文件 `vault.age` |
 | `allkey mcp` | 启动原生 MCP（stdio JSON-RPC 2.0）零明文工具服务 |
