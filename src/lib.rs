@@ -1,6 +1,7 @@
 pub mod apply;
 pub mod cli;
 pub mod cloud;
+mod device;
 pub mod error;
 pub mod import;
 pub mod mcp;

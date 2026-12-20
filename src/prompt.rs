@@ -1,4 +1,4 @@
-//! Only `run` may opt into desktop prompts. Piped input always belongs to the child.
+//! Only `run` may opt into desktop prompts with pipes. Piped input belongs to the child.
 use crate::apply::is_interactive_tty;
 use crate::error::{AppError, Result};
 use crate::paths::{cache_dir, ensure_dir_secure, load_config};
@@ -96,12 +96,9 @@ pub(crate) fn load_for_run(
     }
 
     // A piped child may still have a controlling terminal. Never open it on a pipe.
-    let remote = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
-        .iter()
-        .any(|key| std::env::var_os(key).is_some());
     match mode.route(
         is_interactive_tty(),
-        remote,
+        remote_session(),
         std::env::var_os("CI").is_some(),
     ) {
         PromptMode::Tty => load_vault(path, &prompt_passphrase("Master passphrase: ")?),
@@ -112,11 +109,8 @@ pub(crate) fn load_for_run(
                 ));
             }
             let description = request_description(program, keys, presets, all);
-            let dir = cache_dir()?;
-            ensure_dir_secure(&dir)?;
-            let lock_path = dir.join(format!("prompt-{}.lock", vault_account_id(path)));
             let deadline = Instant::now() + TIMEOUT;
-            let (_lock, waited) = lock_prompt(&lock_path, deadline)?;
+            let (_lock, waited) = vault_prompt_lock(path, deadline)?;
             if let Some(password) = load_cached_passphrase(path)? {
                 return load_vault(path, &password);
             }
@@ -124,7 +118,7 @@ pub(crate) fn load_for_run(
             if waited {
                 return Err(vault_locked());
             }
-            let answer = desktop::ask(&description, deadline)?;
+            let answer = desktop::ask(path, &description, deadline)?;
             if Instant::now() >= deadline {
                 return Err(timeout());
             }
@@ -139,6 +133,95 @@ pub(crate) fn load_for_run(
         }
         _ => Err(vault_locked()),
     }
+}
+
+fn remote_session() -> bool {
+    ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some())
+}
+
+pub(crate) fn device_terminal_lock(path: &Path) -> Result<File> {
+    if !is_interactive_tty() || remote_session() || std::env::var_os("CI").is_some() {
+        return Err(AppError::new(
+            "device_unavailable",
+            "Use a local interactive desktop terminal.",
+        ));
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    if desktop::local_desktop() {
+        return vault_prompt_lock(path, Instant::now() + TIMEOUT).map(|(guard, _)| guard);
+    }
+    let _ = path;
+    Err(AppError::new(
+        "device_unavailable",
+        "Device unlock requires a local Mac or Windows desktop.",
+    ))
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn device_offered(path: &Path, deadline: Instant) -> Result<bool> {
+    let vault = path.to_owned();
+    // A missing or inaccessible binding still permits manual passphrase entry.
+    wait_for_device(deadline, move || {
+        Ok(crate::device::enrolled(&vault).unwrap_or(false))
+    })
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn device_answer(
+    path: &Path,
+    description: &str,
+    remember: bool,
+    deadline: Instant,
+) -> Result<Answer> {
+    let scope = if remember {
+        "Unlock allkey for 8 hours"
+    } else {
+        "Run once with allkey"
+    };
+    let reason = format!("{scope}\n{description}");
+    let vault = path.to_owned();
+    let password = wait_for_device(deadline, move || crate::device::unlock(&vault, &reason))?;
+    Ok(Answer { password, remember })
+}
+
+// Native authentication can outlive the dialog deadline. Only the caller can
+// start a child or write a session, so a late result cannot grant access.
+#[cfg(any(target_os = "macos", windows, test))]
+fn wait_for_device<T: Send + 'static>(
+    deadline: Instant,
+    verify: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    if Instant::now() >= deadline {
+        return Err(timeout());
+    }
+    let (send, recv) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let result = if Instant::now() < deadline {
+                verify()
+            } else {
+                Err(timeout())
+            };
+            let _ = send.send(result);
+        })
+        .map_err(|_| unavailable())?;
+    match recv.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(_) if Instant::now() >= deadline => Err(timeout()),
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(timeout()),
+        Err(_) => Err(unavailable()),
+    }
+}
+
+fn vault_prompt_lock(path: &Path, deadline: Instant) -> Result<(File, bool)> {
+    let dir = cache_dir()?;
+    ensure_dir_secure(&dir)?;
+    lock_prompt(
+        &dir.join(format!("prompt-{}.lock", vault_account_id(path))),
+        deadline,
+    )
 }
 
 fn lock_prompt(path: &Path, deadline: Instant) -> Result<(File, bool)> {
@@ -213,7 +296,7 @@ fn request_description(program: &str, keys: &[String], presets: &[String], all: 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod desktop {
     use super::*;
-    pub(super) fn ask(_: &str, _: Instant) -> Result<Answer> {
+    pub(super) fn ask(_: &Path, _: &str, _: Instant) -> Result<Answer> {
         Err(unavailable())
     }
 }
@@ -263,6 +346,24 @@ mod tests {
             "Program: tool\nRequests: API_KEY, preset ai?GETPIN?0a"
         );
         assert!(request_description("tool", &[], &[], true).contains("ALL key-value secrets"));
+    }
+
+    #[test]
+    fn device_authorization_respects_cancellation_and_the_original_deadline() {
+        let approved = wait_for_device(Instant::now() + TIMEOUT, || Ok(7)).unwrap();
+        assert_eq!(approved, 7);
+        let denied = wait_for_device(Instant::now() + TIMEOUT, || Err::<(), _>(cancelled()));
+        assert_eq!(denied.unwrap_err().code, "prompt_cancelled");
+        let expired = wait_for_device(
+            Instant::now() - Duration::from_millis(1),
+            || -> Result<()> { panic!("expired request must not invoke authentication") },
+        );
+        assert_eq!(expired.unwrap_err().code, "prompt_timeout");
+        let late = wait_for_device(Instant::now() + Duration::from_millis(10), || {
+            std::thread::sleep(Duration::from_millis(100));
+            Ok(7)
+        });
+        assert_eq!(late.unwrap_err().code, "prompt_timeout");
     }
 
     #[test]

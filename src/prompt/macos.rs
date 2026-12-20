@@ -12,13 +12,17 @@ extern "C" {
     fn SessionGetInfo(session: u32, id: *mut u32, attributes: *mut u32) -> i32;
 }
 
-pub(super) fn ask(description: &str, deadline: Instant) -> Result<Answer> {
+pub(super) fn local_desktop() -> bool {
     const GRAPHIC_ACCESS: u32 = 0x0010;
     const REMOTE: u32 = 0x1000;
     let mut flags = 0;
     // Security.framework AuthSession.h allows a null session ID for the caller query.
     let status = unsafe { SessionGetInfo(u32::MAX, std::ptr::null_mut(), &mut flags) };
-    if status != 0 || flags & (GRAPHIC_ACCESS | REMOTE) != GRAPHIC_ACCESS {
+    status == 0 && flags & (GRAPHIC_ACCESS | REMOTE) == GRAPHIC_ACCESS
+}
+
+pub(super) fn ask(path: &Path, description: &str, deadline: Instant) -> Result<Answer> {
+    if !local_desktop() {
         return Err(unavailable());
     }
     let mtm = MainThreadMarker::new().ok_or_else(unavailable)?;
@@ -36,6 +40,10 @@ pub(super) fn ask(description: &str, deadline: Instant) -> Result<Answer> {
         alert.setAccessoryView(Some(&field));
         alert.addButtonWithTitle(ns_string!("Run"));
         alert.addButtonWithTitle(ns_string!("Cancel"));
+        let enrolled = device_offered(path, deadline)?;
+        if enrolled {
+            alert.addButtonWithTitle(ns_string!("Verify with Mac"));
+        }
         alert.setShowsSuppressionButton(true);
         let remember = alert.suppressionButton().ok_or_else(unavailable)?;
         remember.setTitle(ns_string!("Unlock this vault for 8 hours"));
@@ -61,10 +69,14 @@ pub(super) fn ask(description: &str, deadline: Instant) -> Result<Answer> {
         app.activateIgnoringOtherApps(true);
         let response = alert.runModal();
         timer.invalidate();
-        let answer = if response == NSAlertFirstButtonReturn {
+        let remember = remember.state() == NSControlStateValueOn;
+        let answer = if enrolled && response == NSAlertFirstButtonReturn + 2 {
+            field.setStringValue(ns_string!(""));
+            return device_answer(path, description, remember, deadline);
+        } else if response == NSAlertFirstButtonReturn {
             Ok(Answer {
                 password: Zeroizing::new(field.stringValue().to_string()),
-                remember: remember.state() == NSControlStateValueOn,
+                remember,
             })
         } else if Instant::now() >= deadline {
             Err(timeout())

@@ -116,3 +116,63 @@ fn missing_expiry_metadata_cannot_authorize_secret_service_lookup() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("vault_locked"));
     assert!(!home.path().join("queried").exists());
 }
+
+#[test]
+fn device_operations_require_a_local_terminal_even_with_an_environment_passphrase() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".allkey");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("vault.age"), b"locked test vault").unwrap();
+    for args in [
+        ["device", "enroll"],
+        ["device", "revoke"],
+        ["unlock", "--device"],
+    ] {
+        let out = allkey(home.path())
+            .env("ALLKEY_PASSPHRASE", "synthetic-only")
+            .env_remove("CI")
+            .env_remove("SSH_CONNECTION")
+            .env_remove("SSH_CLIENT")
+            .env_remove("SSH_TTY")
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        let error: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(error["error"], "device_unavailable");
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("synthetic-only"));
+    }
+    assert!(!home.path().join(".cache/allkey").exists());
+    let out = allkey(home.path())
+        .args(["unlock", "--device", "--allow-file-cache"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn device_status_only_returns_binding_metadata() {
+    let home = tempfile::tempdir().unwrap();
+    let out = allkey(home.path())
+        .args(["device", "status", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let payload: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(payload.as_object().unwrap().len(), 2);
+    #[cfg(target_os = "macos")]
+    assert_eq!(payload["backend"], "macos-secure-enclave");
+    #[cfg(windows)]
+    assert_eq!(payload["backend"], "windows-hello");
+    #[cfg(any(target_os = "macos", windows))]
+    assert_eq!(payload["status"], "not_enrolled");
+    #[cfg(not(any(target_os = "macos", windows)))]
+    assert_eq!(payload["status"], "unsupported");
+    assert!(!home.path().join(".cache/allkey").exists());
+}

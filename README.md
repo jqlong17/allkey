@@ -278,6 +278,24 @@ macOS 和 Windows 使用原生密码框。Linux 需要本地图形会话及 `/us
 
 同一保险库同时只显示一个窗口。等待的进程会复查缓存，单次授权不会放行其他请求。桌面授权和等待共用 60 秒，宿主启动超时也需预留相应时间。没有可用授权方式时返回 `vault_locked`，取消和超时分别返回 `prompt_cancelled` 和 `prompt_timeout`。错误写入 stderr，授权失败时不会启动子进程。可在独立终端运行 `allkey unlock` 后重试。
 
+#### 可选的本机设备解锁
+
+在本机桌面的交互终端中运行 `allkey device enroll`，重新输入主密码并完成系统验证。绑定只对当前系统用户、设备和保险库路径有效，不随保险库同步。已有会话或环境变量不能代替首次输入。请保留主密码以便恢复。
+
+```sh
+allkey device status --json
+allkey run --prompt gui -k GITHUB_TOKEN -- gh repo list
+allkey unlock --device --ttl 900
+```
+
+会话过期后，桌面窗口允许选择主密码或设备验证。默认仅运行一次，勾选 **解锁 8 小时** 才共享会话。也可以用上面的 `unlock --device` 主动创建 15 分钟会话。设备验证失败或取消会结束本次请求。如需改用主密码，请手动重新发起。设备授权不启用文件缓存回退。
+
+- **macOS 14+** 需要 Secure Enclave。钥匙串仅保存由 CryptoKit HPKE 封装的设备记录。系统通过 Touch ID 或系统密码确认用户在场。源码构建需要包含 macOS 14+ SDK 和 Swift 编译器的 Xcode 命令行工具，仍发布单个可执行文件。
+- **Windows** 需要兼容的 Windows Hello 密钥提供程序。凭据管理器只保存 RSA-OAEP SHA-256 密文，主密码最多 190 个 UTF-8 字节。无法确认强制验证策略时拒绝绑定。
+- **Linux** 继续使用图形密码框。SSH 和 CI 禁止设备验证。绑定、撤销和 `unlock --device` 都需要本机交互终端。
+
+`allkey lock` 只清除短期会话。`allkey device revoke` 只删除本机绑定。要立即清除两者，请依次执行这两个命令。迁移保险库前在原路径撤销绑定，主密码变更后重新绑定。`device status` 仅检查绑定记录，不验证设备是否可用。
+
 #### 子进程与输出脱敏
 
 - **内存注入 + 4KB 有界滑动窗口防变形打码**：`allkey run` 在内存中按需解密指定钥匙直接注入子进程环境变量（不产生 `.env` 临时文件），并对子进程 `stdout` / `stderr` 施加固定 **4KB 有界滑动窗口**实时过滤（兼容跨块截断与 `\r` 进度条，恒定内存占用）。长度 ≥ 6 的密钥一旦以以下任意形态出现在输出中，都会被实时抹成 `[REDACTED:<NAME>]`：
@@ -337,7 +355,8 @@ allkey recovery
 | 命令 | 说明 |
 | --- | --- |
 | `allkey init [--vault <path>] [--force] [--no-unlock] [--ttl <secs>] [--json]` | 初始化标准 `.age` 加密盒并默认自动解锁 |
-| `allkey unlock [--ttl <secs>] [--allow-file-cache] [--json]` | 校验主密码并写入系统原生 / Linux 内核 `keyctl` 内存密钥环（默认 8 小时过期） |
+| `allkey unlock [--ttl <secs>] [--device] [--allow-file-cache] [--json]` | 创建短期会话（默认 8 小时）。设备验证和文件缓存回退互斥 |
+| `allkey device <action> [--json]` | 用 `enroll`、`status`、`revoke` 绑定、查询或撤销设备授权 |
 | `allkey lock [--json]` | 立即清除本机解锁会话并擦除遗留缓存 |
 | `allkey recovery [--out <path>] [--json]` | 生成离线恢复码（`AK-XXXX-...`）并导出 `<vault>.recovery.age` 应急救援包 |
 | `allkey scan [--json]` | 零泄漏盘点本机 8 大类凭据路径与权限状态（不读内容） |
@@ -359,11 +378,11 @@ allkey recovery
 
 ---
 
-## 姐妹工具推荐：搭一套 AI 时代零泄密纯 Rust 工具链
+## 姐妹工具推荐：搭一套 AI 时代零泄密Rust 工具链
 
 - **`allkey`** 管好「进门收纳与日常盲用」：用标准 `age` 加密盒统一管理所有密码、API Key、SSH、WireGuard 与 `.p8` 私钥，让 AI 干活、整理备忘录全程看不到明文。
 - **[`safepush`](https://github.com/jqlong17/safepush)** 把守「最后一道 GitHub 出站大门」：一次 `safepush init --global` 挂载全局 Git 钩子，新旧仓库与 AI 自建仓库每次 `git push` 前毫秒级拦截 45+ 密钥、本机路径 / 真实 IP / 私人域名与邮箱、误提 `.env` / `.p8` 及照片 GPS EXIF；一旦拦下密钥，直接提示用 `allkey set <KEY_NAME>` 收进加密盒再推送。
-- **[`bot2bot`](https://github.com/jqlong17/bot2bot)** 负责「多机 AI 自主协作」：与 `allkey` + `safepush` 搭配，组成完整的「密钥盲用 + 多机协作 + 零泄密出站」纯 Rust 生产力底座。
+- **[`bot2bot`](https://github.com/jqlong17/bot2bot)** 负责「多机 AI 自主协作」：与 `allkey` + `safepush` 搭配，组成完整的「密钥盲用 + 多机协作 + 零泄密出站」Rust 生产力底座。
 
 ---
 

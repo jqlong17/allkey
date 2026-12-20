@@ -16,6 +16,7 @@ use windows_sys::{
 
 const PASSWORD: i32 = 10;
 const REMEMBER: i32 = 11;
+const DEVICE: i32 = 12;
 const TIMED_OUT: isize = 3;
 
 // The three zero WORDs specify default menu, window class and empty title.
@@ -29,10 +30,11 @@ struct Dialog {
     description: Vec<u16>,
     input: Zeroizing<Vec<u16>>,
     remember: bool,
+    enrolled: bool,
     timeout_ms: u32,
 }
 
-fn local_desktop() -> bool {
+pub(super) fn local_desktop() -> bool {
     unsafe {
         let mut flags = USEROBJECTFLAGS::default();
         if GetSystemMetrics(SM_REMOTESESSION) != 0
@@ -72,7 +74,7 @@ fn local_desktop() -> bool {
     }
 }
 
-pub(super) fn ask(description: &str, deadline: Instant) -> Result<Answer> {
+pub(super) fn ask(path: &Path, description: &str, deadline: Instant) -> Result<Answer> {
     if !local_desktop() {
         return Err(unavailable());
     }
@@ -93,6 +95,7 @@ pub(super) fn ask(description: &str, deadline: Instant) -> Result<Answer> {
             .collect(),
         input: Zeroizing::new(vec![0; 4097]),
         remember: false,
+        enrolled: device_offered(path, deadline)?,
         timeout_ms: deadline
             .saturating_duration_since(Instant::now())
             .as_millis()
@@ -111,6 +114,9 @@ pub(super) fn ask(description: &str, deadline: Instant) -> Result<Answer> {
     match response {
         TIMED_OUT => Err(timeout()),
         2 => Err(cancelled()),
+        n if dialog.enrolled && n == DEVICE as isize => {
+            device_answer(path, description, dialog.remember, deadline)
+        }
         1 => Ok(Answer {
             password: Zeroizing::new(
                 String::from_utf16(&dialog.input)
@@ -137,10 +143,14 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 (w!("STATIC"), w!("&Master passphrase"), 0, 0, 10, 60, 240, 10),
                 (w!("EDIT"), w!(""), PASSWORD, edit_style, 10, 73, 240, 15),
                 (w!("BUTTON"), w!("Unlock this vault for &8 hours"), REMEMBER, remember_style, 10, 94, 240, 14),
+                (w!("BUTTON"), w!("Windows &Hello"), DEVICE, WS_TABSTOP, 10, 118, 110, 17),
                 (w!("BUTTON"), w!("&Run"), IDOK, default_style, 142, 118, 50, 17),
                 (w!("BUTTON"), w!("Cancel"), IDCANCEL, WS_TABSTOP, 200, 118, 50, 17),
             ];
             for (class, text, id, style, x, y, width, height) in controls {
+                if id == DEVICE && !dialog.enrolled {
+                    continue;
+                }
                 let mut rect = RECT {
                     left: x,
                     top: y,
@@ -185,13 +195,19 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_TIMER if wp == 1 => {
             EndDialog(hwnd, TIMED_OUT);
         }
-        WM_COMMAND if wp == IDOK as usize => {
+        WM_COMMAND if wp == IDOK as usize || wp == DEVICE as usize => {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Dialog;
             if ptr.is_null() {
                 EndDialog(hwnd, -1);
                 return 1;
             }
             let dialog = &mut *ptr;
+            dialog.remember = IsDlgButtonChecked(hwnd, REMEMBER) == BST_CHECKED;
+            if wp == DEVICE as usize {
+                SetDlgItemTextW(hwnd, PASSWORD, w!(""));
+                EndDialog(hwnd, DEVICE as isize);
+                return 1;
+            }
             let n = GetDlgItemTextW(
                 hwnd,
                 PASSWORD,
@@ -199,7 +215,6 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 dialog.input.len() as i32,
             );
             dialog.input.truncate(n as usize);
-            dialog.remember = IsDlgButtonChecked(hwnd, REMEMBER) == BST_CHECKED;
             SetDlgItemTextW(hwnd, PASSWORD, w!(""));
             EndDialog(hwnd, IDOK as isize);
         }

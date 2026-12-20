@@ -175,7 +175,7 @@ fn response(output: &[u8], confirm: bool) -> Result<Answer> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn ask(description: &str, deadline: Instant) -> Result<Answer> {
+pub(super) fn ask(_: &Path, description: &str, deadline: Instant) -> Result<Answer> {
     check_desktop(deadline)?;
     let program = [
         "/usr/bin/pinentry-qt",

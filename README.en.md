@@ -278,6 +278,24 @@ macOS and Windows use native password fields. Linux requires a local graphical s
 
 Concurrent requests for the same vault share one dialog. Waiters recheck the cache and cannot reuse a one-time approval. Allow for a 60-second desktop prompt and queue timeout in your launcher's startup budget. If no prompt is available, `run` returns `vault_locked`. Cancellation and timeout return `prompt_cancelled` and `prompt_timeout`. On failure, allkey reports the error on stderr and leaves the child command unexecuted. You can run `allkey unlock` in a separate terminal and retry.
 
+#### Optional device unlock
+
+Run `allkey device enroll` in a local interactive desktop terminal. Enter the master passphrase again and confirm the system prompt. Enrollment is specific to the OS user, device and vault path. It stays local when you sync the vault. Existing sessions and environment variables cannot authorize enrollment. Keep your master passphrase for recovery.
+
+```sh
+allkey device status --json
+allkey run --prompt gui -k GITHUB_TOKEN -- gh repo list
+allkey unlock --device --ttl 900
+```
+
+After expiry, choose the master passphrase or device verification in the desktop dialog. The default covers one run. Check **Unlock this vault for 8 hours** to share a session, or use the `unlock --device` example above for 15 minutes. Failure or cancellation ends the request. Start a fresh request to use the master passphrase. Device unlock never enables file fallback.
+
+- **macOS 14+** requires a Secure Enclave. Keychain stores only the device record sealed with CryptoKit HPKE. macOS verifies user presence with Touch ID or the system password. Building from source requires Xcode command line tools with Swift and a macOS 14+ SDK. Distribution remains a single binary.
+- **Windows** requires a compatible Windows Hello key provider. Credential Manager stores only RSA-OAEP SHA-256 ciphertext. Passphrases are limited to 190 UTF-8 bytes. Enrollment fails if mandatory authentication cannot be verified.
+- **Linux** keeps the graphical passphrase prompt. SSH and CI disable device verification. Enrollment, revocation and `unlock --device` require a local interactive terminal.
+
+`allkey lock` clears only the short session. `allkey device revoke` deletes only the local binding. Run both to clear both. Revoke at the old path before moving a vault and enroll again after changing the master passphrase. `device status` checks for a binding record without testing device availability.
+
 #### Child process and redaction
 
 - **In-Memory Injection + 4KB Bounded Sliding-Window Redactor**: `allkey run` injects secrets directly into child environment variables (no `.env` files on disk) and streams `stdout`/`stderr` through a bounded **4KB sliding window** (chunk-boundary safe, `\r` progress-bar friendly, constant memory). Any secret of length ≥ 6 is scrubbed to `[REDACTED:<NAME>]` across all common encodings:
@@ -337,7 +355,8 @@ Trustworthy security tools must be upfront about both their strengths and their 
 | Command | Description |
 | --- | --- |
 | `allkey init [--vault <path>] [--force] [--no-unlock] [--ttl <secs>] [--json]` | Initialize a standard `.age` vault (auto-unlocks by default) |
-| `allkey unlock [--ttl <secs>] [--allow-file-cache] [--json]` | Verify passphrase and cache in OS-native / Linux kernel `keyctl` memory keyring (8h TTL) |
+| `allkey unlock [--ttl <secs>] [--device] [--allow-file-cache] [--json]` | Start a session (default 8 hours). Device authentication and file fallback are mutually exclusive |
+| `allkey device <action> [--json]` | Manage local access with `enroll`, `status` or `revoke` |
 | `allkey lock [--json]` | Clear active unlock session and scrub legacy caches immediately |
 | `allkey recovery [--out <path>] [--json]` | Generate offline recovery code (`AK-XXXX-...`) & export `<vault>.recovery.age` |
 | `allkey scan [--json]` | Zero-leak inventory of local credential paths & permissions (never reads contents) |
@@ -359,11 +378,11 @@ Trustworthy security tools must be upfront about both their strengths and their 
 
 ---
 
-## Sister Tools: A Complete Zero-Leak Pure-Rust AI Stack
+## Sister Tools: A Complete Zero-Leak Rust AI Stack
 
 - **`allkey`** guards **credential intake & daily AI-blind usage**: consolidates every password, API key, SSH key, WireGuard `.conf`, and Apple `.p8` into one standard `age` vault so AI can work and tidy up notes without ever seeing plaintext.
 - **[`safepush`](https://github.com/jqlong17/safepush)** guards **the outbound GitHub gate globally**: one-time `safepush init --global` installs a global Git hook across all existing and new repos, catching 45+ secret formats, local paths / real IPs / personal domains & emails, accidental `.env` / `.p8` commits, and photo GPS EXIF in milliseconds—guiding you straight to `allkey set <KEY_NAME>` whenever a secret is blocked.
-- **[`bot2bot`](https://github.com/jqlong17/bot2bot)** enables **multi-machine AI CLI teaming**: combine all three for a complete, zero-leak pure-Rust AI productivity foundation.
+- **[`bot2bot`](https://github.com/jqlong17/bot2bot)** enables **multi-machine AI CLI teaming**: combine all three for a complete, zero-leak Rust AI productivity foundation.
 
 ---
 
