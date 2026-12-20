@@ -8,6 +8,7 @@ pub mod notes;
 pub mod notes_blind;
 pub mod paths;
 pub mod presets;
+pub mod prompt;
 pub mod run;
 pub mod scan;
 pub mod session;

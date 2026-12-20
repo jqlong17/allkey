@@ -273,6 +273,7 @@ pub fn run_with_redaction(
     let redactor = Arc::new(Redactor::from_env_map(&env_secrets));
 
     let mut cmd = Command::new(&command[0]);
+    cmd.env_remove("ALLKEY_PASSPHRASE");
     if command.len() > 1 {
         cmd.args(&command[1..]);
     }

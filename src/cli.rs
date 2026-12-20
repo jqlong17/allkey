@@ -22,6 +22,7 @@ use crate::paths::{
     expand_tilde_path, load_config, resolve_vault_path, save_config, AllkeyConfig,
 };
 use crate::presets::{find_preset, infer_preset_for_key, PRESETS};
+use crate::prompt::{load_for_run, PromptMode};
 use crate::run::run_with_redaction;
 use crate::scan::scan_local_credentials;
 use crate::session::{
@@ -226,6 +227,9 @@ pub enum Commands {
     },
     /// AI-blind execution: inject decrypted secrets into child env & redact stdout/stderr in real time
     Run {
+        /// Locked vault prompt (default: tty). Auto uses a local desktop when stdin or stderr is piped
+        #[arg(long, value_enum)]
+        prompt: Option<PromptMode>,
         /// Never prompt for the master passphrase, even when stdin and stderr are terminals
         #[arg(long)]
         non_interactive: bool,
@@ -923,6 +927,7 @@ pub fn execute(cli: Cli) -> Result<i32> {
         }
 
         Commands::Run {
+            prompt,
             non_interactive,
             keys,
             presets,
@@ -934,10 +939,9 @@ pub fn execute(cli: Cli) -> Result<i32> {
                     "Specify at least one of -k <NAME>, --preset <PRESET>, or --all",
                 ));
             }
-            // A piped child can still open its parent's controlling terminal via /dev/tty.
-            let allow_prompt = !non_interactive && is_interactive_tty();
-            let passphrase = resolve_passphrase(&vault_path, allow_prompt)?;
-            let vault = load_vault(&vault_path, &passphrase)?;
+            let program = command.first().ok_or_else(|| AppError::invalid_input("Missing command"))?;
+            let mode = PromptMode::resolve(non_interactive, prompt)?;
+            let vault = load_for_run(&vault_path, mode, program, &keys, &presets, all)?;
             run_with_redaction(&vault, &keys, &presets, all, &command)
         }
 

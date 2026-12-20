@@ -57,6 +57,10 @@ allkey run --preset ai -- python scripts/evaluate.py
 allkey run -k GITHUB_TOKEN --preset pkg -- npm publish
 ```
 
+For a user-approved desktop workflow, use `allkey run --prompt auto` to let the user unlock locally after expiry. The master passphrase stays out of chat and the child's stdin. An interactive SSH terminal uses hidden CLI input. A piped SSH call cannot open a desktop dialog. Desktop prompts default to one run, with an optional shared 8-hour unlock. Allow 60 seconds for approval. Respect cancellation and timeout without retrying automatically.
+
+Use `--non-interactive` for unattended launchers, including those with a PTY. It overrides any prompt configuration. If the vault is locked, surface `vault_locked` and ask the user to run `allkey unlock` locally. Native MCP tools never open an allkey prompt.
+
 > Run only trusted tools/scripts under `allkey run`. Do not run `env`, `printenv`, `echo $SECRET`, or inspection commands on injected secrets.
 
 ---

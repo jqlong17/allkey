@@ -28,7 +28,7 @@ struct SessionEnvelope {
     opt_in: bool,
 }
 
-fn vault_account_id(vault_path: &Path) -> String {
+pub(crate) fn vault_account_id(vault_path: &Path) -> String {
     let normalized = fs::canonicalize(vault_path).unwrap_or_else(|_| vault_path.to_path_buf());
     let mut hasher = Sha256::new();
     hasher.update(normalized.to_string_lossy().as_bytes());
@@ -69,13 +69,7 @@ pub fn prompt_new_passphrase() -> Result<Zeroizing<String>> {
 /// 2. OS-native / kernel-memory unlocked session cache
 /// 3. Interactive hidden prompt (if `allow_prompt` is true)
 pub fn resolve_passphrase(vault_path: &Path, allow_prompt: bool) -> Result<Zeroizing<String>> {
-    if let Ok(env_pw) = std::env::var("ALLKEY_PASSPHRASE") {
-        if !env_pw.is_empty() {
-            return Ok(Zeroizing::new(env_pw));
-        }
-    }
-
-    if let Some(cached) = load_cached_passphrase(vault_path)? {
+    if let Some(cached) = available_passphrase(vault_path)? {
         return Ok(cached);
     }
 
@@ -83,10 +77,23 @@ pub fn resolve_passphrase(vault_path: &Path, allow_prompt: bool) -> Result<Zeroi
         return prompt_passphrase("Master passphrase: ");
     }
 
-    Err(AppError::new(
+    Err(vault_locked())
+}
+
+pub(crate) fn available_passphrase(vault_path: &Path) -> Result<Option<Zeroizing<String>>> {
+    if let Ok(env_pw) = std::env::var("ALLKEY_PASSPHRASE") {
+        if !env_pw.is_empty() {
+            return Ok(Some(Zeroizing::new(env_pw)));
+        }
+    }
+    load_cached_passphrase(vault_path)
+}
+
+pub(crate) fn vault_locked() -> AppError {
+    AppError::new(
         "vault_locked",
         "Vault is locked. Run `allkey unlock` in your terminal or set ALLKEY_PASSPHRASE.",
-    ))
+    )
 }
 
 pub fn store_passphrase(
@@ -107,7 +114,10 @@ pub fn store_passphrase(
     {
         if store_macos_keychain(&account, passphrase).is_ok() {
             // Also record expiry metadata (without secret) in cache
-            let _ = write_expiry_meta(vault_path, &expires_str);
+            if let Err(err) = write_expiry_meta(vault_path, &expires_str) {
+                let _ = clear_macos_keychain(&account);
+                return Err(err);
+            }
             return Ok(SessionStatus {
                 backend: "macos-keychain".to_string(),
                 expires_at: Some(expires_str),
@@ -132,7 +142,10 @@ pub fn store_passphrase(
         let disable_keyring = std::env::var("ALLKEY_DISABLE_KEYRING").ok().as_deref() == Some("1");
         if !disable_keyring {
             if store_linux_secret_tool(&account, passphrase).is_ok() {
-                let _ = write_expiry_meta(vault_path, &expires_str);
+                if let Err(err) = write_expiry_meta(vault_path, &expires_str) {
+                    let _ = clear_linux_secret_tool(&account);
+                    return Err(err);
+                }
                 return Ok(SessionStatus {
                     backend: "linux-secret-tool".to_string(),
                     expires_at: Some(expires_str),
@@ -219,8 +232,8 @@ pub fn load_cached_passphrase(vault_path: &Path) -> Result<Option<Zeroizing<Stri
     let account = vault_account_id(vault_path);
 
     #[cfg(target_os = "macos")]
-    {
-        if !is_expiry_meta_expired(vault_path) {
+    if let Some(expired) = expiry_meta_expired(vault_path) {
+        if !expired {
             if let Ok(Some(pw)) = load_macos_keychain(&account) {
                 return Ok(Some(pw));
             }
@@ -241,13 +254,15 @@ pub fn load_cached_passphrase(vault_path: &Path) -> Result<Option<Zeroizing<Stri
     {
         let disable_keyring = std::env::var("ALLKEY_DISABLE_KEYRING").ok().as_deref() == Some("1");
         if !disable_keyring {
-            if !is_expiry_meta_expired(vault_path) {
-                if let Ok(Some(pw)) = load_linux_secret_tool(&account) {
-                    return Ok(Some(pw));
+            if let Some(expired) = expiry_meta_expired(vault_path) {
+                if !expired {
+                    if let Ok(Some(pw)) = load_linux_secret_tool(&account) {
+                        return Ok(Some(pw));
+                    }
+                } else {
+                    let _ = clear_linux_secret_tool(&account);
+                    let _ = remove_expiry_meta(vault_path);
                 }
-            } else {
-                let _ = clear_linux_secret_tool(&account);
-                let _ = remove_expiry_meta(vault_path);
             }
 
             if let Ok(Some(pw)) = load_linux_keyctl(&account) {
@@ -415,14 +430,10 @@ fn remove_expiry_meta(vault_path: &Path) -> Result<()> {
 }
 
 #[allow(dead_code)]
-fn is_expiry_meta_expired(vault_path: &Path) -> bool {
-    let Ok(path) = expiry_meta_path(vault_path) else {
-        return false;
-    };
-    let Ok(text) = fs::read_to_string(path) else {
-        return false;
-    };
-    is_expired(text.trim())
+fn expiry_meta_expired(vault_path: &Path) -> Option<bool> {
+    // Missing/unreadable metadata never authorizes a persistent keyring read.
+    let text = fs::read_to_string(expiry_meta_path(vault_path).ok()?).ok()?;
+    Some(is_expired(text.trim()))
 }
 
 fn is_expired(rfc3339: &str) -> bool {
@@ -738,7 +749,8 @@ fn store_windows_dpapi(vault_path: &Path, passphrase: &str, expires_str: &str) -
     let path = session_file_path(vault_path)?;
 
     // Pass secret via stdin to PowerShell DPAPI (CurrentUser scope).
-    let script = "$pw = [Console]::In.ReadToEnd(); \
+    let script = "[Console]::InputEncoding = [Text.UTF8Encoding]::new($false); \
+        $pw = [Console]::In.ReadToEnd(); \
         $sec = ConvertTo-SecureString -String $pw -AsPlainText -Force; \
         ConvertFrom-SecureString -SecureString $sec";
     let mut child = Command::new("powershell")
@@ -793,7 +805,8 @@ fn load_windows_dpapi(vault_path: &Path) -> Result<Option<Zeroizing<String>>> {
     let Some(blob) = env.payload.strip_prefix("dpapi:") else {
         return Ok(None);
     };
-    let script = "$blob = [Console]::In.ReadToEnd().Trim(); \
+    let script = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); \
+        $blob = [Console]::In.ReadToEnd().Trim(); \
         $sec = ConvertTo-SecureString -String $blob; \
         $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec); \
         try { [Console]::Out.Write([Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)) } \

@@ -1,0 +1,118 @@
+use std::fs;
+use std::process::{Command, Stdio};
+
+fn allkey(home: &std::path::Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_allkey"));
+    cmd.env("ALLKEY_HOME", home)
+        .env("ALLKEY_DISABLE_KEYRING", "1")
+        .env_remove("ALLKEY_VAULT")
+        .env_remove("ALLKEY_PASSPHRASE")
+        .stdin(Stdio::piped());
+    cmd
+}
+
+#[test]
+fn redirected_run_never_reads_the_terminal_or_prompts_over_ssh() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".allkey");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("vault.age"), b"locked test vault").unwrap();
+    let config = dir.join("config.json");
+    fs::write(&config, r#"{"prompt":"auto"}"#).unwrap();
+    for flags in [
+        &[][..],
+        &["--prompt", "auto"],
+        &["--prompt", "tty"],
+        &["--prompt", "gui"],
+        &["--prompt", "never"],
+        &["--non-interactive", "--prompt", "gui"],
+    ] {
+        let out = allkey(home.path())
+            .env_remove("CI")
+            .env("SSH_CONNECTION", "test")
+            .env("DISPLAY", "localhost:10.0")
+            .arg("run")
+            .args(flags)
+            .args(["--all", "--", "must-not-start"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("vault_locked"));
+    }
+    assert!(!home.path().join(".cache/allkey").exists());
+
+    fs::write(&config, r#"{"prompt":"unknown"}"#).unwrap();
+    for (flags, code) in [
+        (&[][..], "invalid_input"),
+        (&["--prompt", "never"][..], "vault_locked"),
+        (&["--non-interactive"][..], "vault_locked"),
+    ] {
+        let out = allkey(home.path())
+            .arg("run")
+            .args(flags)
+            .args(["--all", "--", "must-not-start"])
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&out.stderr).contains(code));
+    }
+}
+
+#[test]
+fn available_credentials_skip_gui_preserve_stdin_and_do_not_forward_master_passphrase() {
+    use std::io::Write;
+    let home = tempfile::tempdir().unwrap();
+    let pass = "synthetic-prompt-test";
+    let status = allkey(home.path())
+        .env("ALLKEY_PASSPHRASE", pass)
+        .args(["init", "--no-unlock"])
+        .output()
+        .unwrap()
+        .status;
+    assert!(status.success());
+    #[cfg(unix)]
+    let command = [
+        "/bin/sh",
+        "-c",
+        "test -z \"${ALLKEY_PASSPHRASE+x}\" || exit 3; cat; exit 7",
+    ];
+    #[cfg(windows)]
+    let command = ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+        "if (Test-Path Env:ALLKEY_PASSPHRASE) { exit 3 }; [Console]::Out.Write([Console]::In.ReadToEnd()); exit 7"];
+    let mut child = allkey(home.path())
+        .env("ALLKEY_PASSPHRASE", pass)
+        .args(["run", "--prompt", "gui", "--all", "--"])
+        .args(command)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"protocol input")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(7));
+    assert_eq!(out.stdout, b"protocol input");
+    assert!(out.stderr.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn missing_expiry_metadata_cannot_authorize_secret_service_lookup() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let helper = home.path().join("secret-tool");
+    fs::write(&helper, "#!/bin/sh\n: > \"$ALLKEY_HOME/queried\"\n").unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    let out = allkey(home.path())
+        .env_remove("ALLKEY_DISABLE_KEYRING")
+        .env("PATH", home.path())
+        .args(["run", "--non-interactive", "--all", "--", "must-not-start"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("vault_locked"));
+    assert!(!home.path().join("queried").exists());
+}
