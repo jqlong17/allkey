@@ -1,10 +1,16 @@
-use serde_json::{json, Value};
+use allkey::update::{
+    platform_asset_for, run_update_with_runtime, InstallChannel, SemVer, UpdateMethod,
+    UpdateOptions, UpdateRuntime, DEFAULT_RELEASE_API_BASE,
+};
+use serde_json::json;
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -93,27 +99,50 @@ impl Drop for MockHttpServer {
     }
 }
 
-fn allkey_update_cmd(api_base: &str, target_bin: &Path, current_version: &str) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_allkey"));
-    cmd.env("ALLKEY_UPDATE_API_BASE", api_base)
-        .env("ALLKEY_UPDATE_TARGET_BIN", target_bin)
-        .env("ALLKEY_UPDATE_CURRENT_VERSION", current_version)
-        .env("NO_PROXY", "127.0.0.1,localhost")
-        .env_remove("http_proxy")
-        .env_remove("https_proxy")
-        .env_remove("all_proxy")
-        .env_remove("HTTP_PROXY")
-        .env_remove("HTTPS_PROXY")
-        .env_remove("ALL_PROXY")
-        .env_remove("GITHUB_TOKEN")
-        .env_remove("GH_TOKEN");
-    cmd
+fn test_runtime(
+    api_base: &str,
+    exe_path: &Path,
+    current_version: &str,
+    cargo_home: Option<PathBuf>,
+    brew_override: Option<PathBuf>,
+) -> UpdateRuntime {
+    let canonical = fs::canonicalize(exe_path).unwrap_or_else(|_| exe_path.to_path_buf());
+    UpdateRuntime {
+        api_base: api_base.to_string(),
+        allow_loopback_http: true,
+        executable_path: exe_path.to_path_buf(),
+        canonical_path: canonical,
+        current_version: SemVer::parse(current_version).unwrap(),
+        cargo_home,
+        brew_bin_override: brew_override,
+        clear_proxy_env: true,
+    }
 }
 
+fn default_opts() -> UpdateOptions {
+    UpdateOptions {
+        check: false,
+        version: None,
+        method: UpdateMethod::Auto,
+        force: false,
+        quiet_subprocess: true,
+    }
+}
+
+#[cfg(unix)]
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(bytes);
     hex::encode(h.finalize())
+}
+
+#[test]
+fn test_production_runtime_ignores_test_env_overrides() {
+    let rt = UpdateRuntime::production().unwrap();
+    assert_eq!(rt.api_base, DEFAULT_RELEASE_API_BASE);
+    assert!(!rt.allow_loopback_http);
+    assert!(rt.brew_bin_override.is_none());
+    assert!(!rt.clear_proxy_env);
 }
 
 #[test]
@@ -141,49 +170,45 @@ fn test_update_check_and_cargo_channel_delegation() {
     let server = MockHttpServer::start(routes);
 
     // 1. `--check` detects Cargo channel and reports update available
-    let out = allkey_update_cmd(&server.base_url, &fake_bin, "0.5.0")
-        .env("CARGO_HOME", &cargo_home)
-        .args(["update", "--check", "--json"])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "update --check failed: {}",
-        String::from_utf8_lossy(&out.stderr)
+    let rt = test_runtime(
+        &server.base_url,
+        &fake_bin,
+        "0.5.0",
+        Some(cargo_home.clone()),
+        None,
     );
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["status"], "update_available");
-    assert_eq!(report["channel"], "cargo");
-    assert_eq!(report["method_used"], "cargo");
-    assert_eq!(report["latest_version"], "0.9.0");
-    assert_eq!(report["command_hint"], "cargo install allkey --locked");
+    let mut opts = default_opts();
+    opts.check = true;
+    let report = run_update_with_runtime(&opts, &rt).unwrap();
+    assert_eq!(report.status, "update_available");
+    assert_eq!(report.channel, InstallChannel::Cargo);
+    assert_eq!(report.method_used, "cargo");
+    assert_eq!(report.latest_version, "0.9.0");
+    assert_eq!(
+        report.command_hint.as_deref(),
+        Some("cargo install allkey --locked")
+    );
 
     // 2. Without `--method direct`, Cargo channel does not overwrite the binary
-    let out = allkey_update_cmd(&server.base_url, &fake_bin, "0.5.0")
-        .env("CARGO_HOME", &cargo_home)
-        .args(["update", "--json"])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["status"], "delegated_cargo");
+    let report = run_update_with_runtime(&default_opts(), &rt).unwrap();
+    assert_eq!(report.status, "delegated_cargo");
     assert_eq!(fs::read(&fake_bin).unwrap(), b"stub");
 
     // 3. Already up-to-date
-    let out = allkey_update_cmd(&server.base_url, &fake_bin, "0.9.0")
-        .env("CARGO_HOME", &cargo_home)
-        .args(["update", "--json"])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["status"], "up_to_date");
+    let rt_latest = test_runtime(
+        &server.base_url,
+        &fake_bin,
+        "0.9.0",
+        Some(cargo_home),
+        None,
+    );
+    let report = run_update_with_runtime(&default_opts(), &rt_latest).unwrap();
+    assert_eq!(report.status, "up_to_date");
 }
 
 #[test]
 fn test_update_direct_rejects_missing_and_mismatched_sha256() {
-    let Ok(platform) = allkey::update::platform_asset_for(std::env::consts::OS, std::env::consts::ARCH)
-    else {
+    let Ok(platform) = platform_asset_for(std::env::consts::OS, std::env::consts::ARCH) else {
         return;
     };
 
@@ -192,8 +217,6 @@ fn test_update_direct_rejects_missing_and_mismatched_sha256() {
     fs::write(&target_bin, b"original-binary").unwrap();
 
     // Case A: Release missing SHA256SUMS.txt
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let _ = listener;
     let mut routes = HashMap::new();
     routes.insert(
         "/releases/latest".to_string(),
@@ -214,13 +237,9 @@ fn test_update_direct_rejects_missing_and_mismatched_sha256() {
     );
     let server = MockHttpServer::start(routes);
 
-    let out = allkey_update_cmd(&server.base_url, &target_bin, "0.5.0")
-        .args(["update", "--json"])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    let err_text = String::from_utf8_lossy(&out.stderr);
-    assert!(err_text.contains("checksum_missing"), "stderr: {err_text}");
+    let rt = test_runtime(&server.base_url, &target_bin, "0.5.0", None, None);
+    let err = run_update_with_runtime(&default_opts(), &rt).unwrap_err();
+    assert_eq!(err.code, "checksum_missing");
     assert_eq!(fs::read(&target_bin).unwrap(), b"original-binary");
 
     // Case B: SHA-256 mismatch
@@ -237,7 +256,6 @@ fn test_update_direct_rejects_missing_and_mismatched_sha256() {
         "/download/SHA256SUMS.txt".to_string(),
         (200, "text/plain".to_string(), sums.into_bytes()),
     );
-    // Start a server first to know its port, then serve release metadata pointing to it
     let server_assets = MockHttpServer::start(routes2);
     let mut routes_api = HashMap::new();
     routes_api.insert(
@@ -263,13 +281,9 @@ fn test_update_direct_rejects_missing_and_mismatched_sha256() {
     );
     let server_api = MockHttpServer::start(routes_api);
 
-    let out = allkey_update_cmd(&server_api.base_url, &target_bin, "0.5.0")
-        .args(["update", "--json"])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    let err_text = String::from_utf8_lossy(&out.stderr);
-    assert!(err_text.contains("checksum_mismatch"), "stderr: {err_text}");
+    let rt2 = test_runtime(&server_api.base_url, &target_bin, "0.5.0", None, None);
+    let err = run_update_with_runtime(&default_opts(), &rt2).unwrap_err();
+    assert_eq!(err.code, "checksum_mismatch");
     assert_eq!(fs::read(&target_bin).unwrap(), b"original-binary");
 }
 
@@ -278,8 +292,7 @@ fn test_update_direct_rejects_missing_and_mismatched_sha256() {
 fn test_update_direct_e2e_tarball_verify_smoke_and_atomic_swap() {
     use std::os::unix::fs::PermissionsExt;
 
-    let Ok(platform) = allkey::update::platform_asset_for(std::env::consts::OS, std::env::consts::ARCH)
-    else {
+    let Ok(platform) = platform_asset_for(std::env::consts::OS, std::env::consts::ARCH) else {
         return;
     };
 
@@ -347,30 +360,151 @@ fn test_update_direct_e2e_tarball_verify_smoke_and_atomic_swap() {
     );
     let api_server = MockHttpServer::start(api_routes);
 
-    // Run real update pinned to v0.9.0
-    let out = allkey_update_cmd(&api_server.base_url, &target_bin, "0.5.0")
-        .args(["update", "--version", "0.9.0", "--json"])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "direct update failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["status"], "updated");
-    assert_eq!(report["channel"], "direct");
-    assert_eq!(report["method_used"], "direct");
-    assert_eq!(report["latest_version"], "0.9.0");
-    assert_eq!(report["sha256"], expected_hash);
+    let rt = test_runtime(&api_server.base_url, &target_bin, "0.5.0", None, None);
+    let mut opts = default_opts();
+    opts.version = Some("0.9.0".to_string());
+    let report = run_update_with_runtime(&opts, &rt).unwrap();
+    assert_eq!(report.status, "updated");
+    assert_eq!(report.channel, InstallChannel::Direct);
+    assert_eq!(report.method_used, "direct");
+    assert_eq!(report.latest_version, "0.9.0");
+    assert_eq!(report.sha256.as_deref(), Some(expected_hash.as_str()));
 
-    // Confirm replaced executable runs and reports 0.9.0
     let ver_out = Command::new(&target_bin).arg("--version").output().unwrap();
     assert!(ver_out.status.success());
     assert_eq!(
         String::from_utf8_lossy(&ver_out.stdout).trim(),
         "allkey 0.9.0"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_update_direct_rejects_symlink_in_archive_and_substring_version_spoof() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let Ok(platform) = platform_asset_for(std::env::consts::OS, std::env::consts::ARCH) else {
+        return;
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let install_dir = tmp.path().join("bin");
+    fs::create_dir_all(&install_dir).unwrap();
+    let target_bin = install_dir.join("allkey");
+    let orig_body = "#!/bin/sh\necho \"allkey 0.5.0\"\n";
+    fs::write(&target_bin, orig_body).unwrap();
+    fs::set_permissions(&target_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Case 1: Archive whose inner binary entry is a symlink
+    let sym_stage = tmp.path().join("sym-stage");
+    fs::create_dir_all(&sym_stage).unwrap();
+    symlink("/bin/sh", sym_stage.join(platform.inner_binary)).unwrap();
+    let sym_archive = tmp.path().join("sym.tar.gz");
+    assert!(Command::new("tar")
+        .args(["-czf"])
+        .arg(&sym_archive)
+        .arg("-C")
+        .arg(&sym_stage)
+        .arg(platform.inner_binary)
+        .status()
+        .unwrap()
+        .success());
+    let sym_bytes = fs::read(&sym_archive).unwrap();
+    let sym_hash = sha256_hex(&sym_bytes);
+
+    // Case 2: Archive whose binary prints "allkey 10.9.0" (substring match for "0.9.0")
+    let spoof_stage = tmp.path().join("spoof-stage");
+    fs::create_dir_all(&spoof_stage).unwrap();
+    let spoof_bin = spoof_stage.join(platform.inner_binary);
+    fs::write(&spoof_bin, "#!/bin/sh\necho \"allkey 10.9.0\"\n").unwrap();
+    fs::set_permissions(&spoof_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let spoof_archive = tmp.path().join("spoof.tar.gz");
+    assert!(Command::new("tar")
+        .args(["-czf"])
+        .arg(&spoof_archive)
+        .arg("-C")
+        .arg(&spoof_stage)
+        .arg(platform.inner_binary)
+        .status()
+        .unwrap()
+        .success());
+    let spoof_bytes = fs::read(&spoof_archive).unwrap();
+    let spoof_hash = sha256_hex(&spoof_bytes);
+
+    let mut asset_routes = HashMap::new();
+    asset_routes.insert(
+        "/sym.tar.gz".to_string(),
+        (200, "application/gzip".to_string(), sym_bytes),
+    );
+    asset_routes.insert(
+        "/sym.sums".to_string(),
+        (
+            200,
+            "text/plain".to_string(),
+            format!("{sym_hash}  {}\n", platform.archive_name).into_bytes(),
+        ),
+    );
+    asset_routes.insert(
+        "/spoof.tar.gz".to_string(),
+        (200, "application/gzip".to_string(), spoof_bytes),
+    );
+    asset_routes.insert(
+        "/spoof.sums".to_string(),
+        (
+            200,
+            "text/plain".to_string(),
+            format!("{spoof_hash}  {}\n", platform.archive_name).into_bytes(),
+        ),
+    );
+    let asset_server = MockHttpServer::start(asset_routes);
+
+    let mut api_routes = HashMap::new();
+    api_routes.insert(
+        "/releases/tags/v0.9.0".to_string(),
+        (
+            200,
+            "application/json".to_string(),
+            serde_json::to_vec(&json!({
+                "tag_name": "v0.9.0",
+                "assets": [
+                    { "name": platform.archive_name, "browser_download_url": format!("{}/sym.tar.gz", asset_server.base_url) },
+                    { "name": "SHA256SUMS.txt", "browser_download_url": format!("{}/sym.sums", asset_server.base_url) }
+                ]
+            }))
+            .unwrap(),
+        ),
+    );
+    api_routes.insert(
+        "/releases/tags/v0.9.1".to_string(),
+        (
+            200,
+            "application/json".to_string(),
+            serde_json::to_vec(&json!({
+                "tag_name": "v0.9.1",
+                "assets": [
+                    { "name": platform.archive_name, "browser_download_url": format!("{}/spoof.tar.gz", asset_server.base_url) },
+                    { "name": "SHA256SUMS.txt", "browser_download_url": format!("{}/spoof.sums", asset_server.base_url) }
+                ]
+            }))
+            .unwrap(),
+        ),
+    );
+    let api_server = MockHttpServer::start(api_routes);
+
+    let rt = test_runtime(&api_server.base_url, &target_bin, "0.5.0", None, None);
+
+    let mut opts_sym = default_opts();
+    opts_sym.version = Some("0.9.0".to_string());
+    let err = run_update_with_runtime(&opts_sym, &rt).unwrap_err();
+    assert_eq!(err.code, "unsafe_archive");
+    assert_eq!(fs::read_to_string(&target_bin).unwrap(), orig_body);
+
+    let mut opts_spoof = default_opts();
+    opts_spoof.version = Some("0.9.1".to_string());
+    let err = run_update_with_runtime(&opts_spoof, &rt).unwrap_err();
+    assert_eq!(err.code, "command_error");
+    assert!(err.message.contains("smoke check"), "msg: {}", err.message);
+    assert_eq!(fs::read_to_string(&target_bin).unwrap(), orig_body);
 }
 
 #[cfg(unix)]
@@ -397,7 +531,6 @@ fn test_update_homebrew_channel_delegates_and_guards_cellar() {
     let brew_symlink = bin_dir.join("allkey");
     symlink(&v05_bin, &brew_symlink).unwrap();
 
-    // Mock brew binary that answers `list --full-name --formula` and switches symlink on `upgrade`
     let brew_log = tmp.path().join("brew.log");
     let mock_brew = bin_dir.join("brew");
     let brew_script = format!(
@@ -434,37 +567,30 @@ fn test_update_homebrew_channel_delegates_and_guards_cellar() {
     );
     let server = MockHttpServer::start(routes);
 
-    // 1. `--method direct` must refuse to overwrite Homebrew Cellar binary
-    let out = allkey_update_cmd(&server.base_url, &brew_symlink, "0.5.0")
-        .args(["update", "--method", "direct", "--json"])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("Homebrew Cellar"));
+    let rt = test_runtime(&server.base_url, &brew_symlink, "0.5.0", None, None);
 
-    // 2. `--version` with Homebrew must fail cleanly
-    let out = allkey_update_cmd(&server.base_url, &brew_symlink, "0.5.0")
-        .args(["update", "--version", "0.9.0", "--json"])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid_input"));
+    // 1. `--method direct` must refuse to overwrite Homebrew Cellar binary
+    let mut opts_direct = default_opts();
+    opts_direct.method = UpdateMethod::Direct;
+    let err = run_update_with_runtime(&opts_direct, &rt).unwrap_err();
+    assert_eq!(err.code, "invalid_input");
+    assert!(err.message.contains("Homebrew Cellar"));
+
+    // 2. `--version` with Homebrew must fail cleanly before any network call
+    let mut opts_pin = default_opts();
+    opts_pin.version = Some("0.9.0".to_string());
+    let err = run_update_with_runtime(&opts_pin, &rt).unwrap_err();
+    assert_eq!(err.code, "invalid_input");
 
     // 3. Auto update detects Homebrew Cellar and delegates to `brew upgrade jqlong17/tap/allkey`
-    let out = allkey_update_cmd(&server.base_url, &brew_symlink, "0.5.0")
-        .args(["update", "--json"])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "homebrew update failed: {}",
-        String::from_utf8_lossy(&out.stderr)
+    let report = run_update_with_runtime(&default_opts(), &rt).unwrap();
+    assert_eq!(report.status, "updated");
+    assert_eq!(report.channel, InstallChannel::Homebrew);
+    assert_eq!(report.method_used, "homebrew");
+    assert_eq!(
+        report.command_hint.as_deref(),
+        Some("brew upgrade jqlong17/tap/allkey")
     );
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["status"], "updated");
-    assert_eq!(report["channel"], "homebrew");
-    assert_eq!(report["method_used"], "homebrew");
-    assert_eq!(report["command_hint"], "brew upgrade jqlong17/tap/allkey");
 
     let log_text = fs::read_to_string(&brew_log).unwrap();
     assert!(

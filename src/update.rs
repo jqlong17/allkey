@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::env;
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,6 +13,15 @@ use zeroize::Zeroizing;
 
 pub const DEFAULT_RELEASE_API_BASE: &str = "https://api.github.com/repos/jqlong17/allkey";
 pub const SHA256SUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
+pub const MAX_METADATA_BYTES: u64 = 1_048_576; // 1 MiB for Release JSON / SHA256SUMS.txt
+pub const MAX_ARCHIVE_BYTES: u64 = 104_857_600; // 100 MiB for release archives
+
+const ALLOWED_GITHUB_HOSTS: &[&str] = &[
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -58,6 +67,41 @@ pub struct UpdateOptions {
     pub method: UpdateMethod,
     pub force: bool,
     pub quiet_subprocess: bool,
+}
+
+/// Injectable runtime environment for `run_update_with_runtime`.
+///
+/// Production builds always construct this via `UpdateRuntime::production()` and never read
+/// test-override environment variables (`api_base`, `brew_bin`, `target_bin`, `current_version`).
+#[derive(Debug, Clone)]
+pub struct UpdateRuntime {
+    pub api_base: String,
+    pub allow_loopback_http: bool,
+    pub executable_path: PathBuf,
+    pub canonical_path: PathBuf,
+    pub current_version: SemVer,
+    pub cargo_home: Option<PathBuf>,
+    pub brew_bin_override: Option<PathBuf>,
+    pub clear_proxy_env: bool,
+}
+
+impl UpdateRuntime {
+    pub fn production() -> Result<Self> {
+        let exe = env::current_exe()
+            .map_err(|e| AppError::io("Failed determining current allkey executable path", e))?;
+        let canonical = fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
+        let current_version = SemVer::parse(env!("CARGO_PKG_VERSION"))?;
+        Ok(Self {
+            api_base: DEFAULT_RELEASE_API_BASE.to_string(),
+            allow_loopback_http: false,
+            executable_path: exe,
+            canonical_path: canonical,
+            current_version,
+            cargo_home: resolve_cargo_home(),
+            brew_bin_override: None,
+            clear_proxy_env: false,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -349,7 +393,6 @@ pub fn parse_sha256sums(contents: &str, asset_name: &str) -> Result<String> {
         let Some(file_part) = parts.next() else {
             continue;
         };
-        // Handle optional binary marker '*' or leading './'
         let cleaned = file_part
             .trim_start_matches('*')
             .trim_start_matches("./");
@@ -402,22 +445,79 @@ fn curl_bin() -> &'static str {
     }
 }
 
-fn is_loopback_http(url: &str) -> bool {
-    url.starts_with("http://127.0.0.1:")
-        || url.starts_with("http://127.0.0.1/")
-        || url.starts_with("http://localhost:")
-        || url.starts_with("http://localhost/")
+fn extract_url_authority<'a>(url: &'a str, scheme_prefix: &str) -> Option<&'a str> {
+    let rest = url.strip_prefix(scheme_prefix)?;
+    let end = rest
+        .find(['/', '?', '#'])
+        .unwrap_or(rest.len());
+    let authority = &rest[..end];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    Some(authority)
 }
 
-fn validate_update_url(url: &str, allow_loopback_http: bool) -> Result<()> {
-    if url.starts_with("https://") {
-        return Ok(());
+fn split_host_port(authority: &str) -> Option<(&str, Option<u16>)> {
+    if authority.starts_with('[') {
+        return None;
     }
-    if allow_loopback_http && is_loopback_http(url) {
-        return Ok(());
+    match authority.rsplit_once(':') {
+        Some((host, port_str)) => {
+            if host.is_empty()
+                || port_str.is_empty()
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let port = port_str.parse::<u16>().ok()?;
+            Some((host, Some(port)))
+        }
+        None => Some((authority, None)),
     }
+}
+
+/// Validate an update URL.
+///
+/// In production (`allow_loopback_http == false`), requires `https://` with no userinfo and pins
+/// the host to official GitHub Release domains (`api.github.com`, `github.com`,
+/// `objects.githubusercontent.com`, `release-assets.githubusercontent.com`).
+pub fn validate_update_url(url: &str, allow_loopback_http: bool) -> Result<()> {
+    if url.is_empty()
+        || url
+            .chars()
+            .any(|c| c.is_ascii_control() || c.is_ascii_whitespace())
+    {
+        return Err(AppError::invalid_input(format!(
+            "Invalid update URL: {url}"
+        )));
+    }
+
+    if let Some(authority) = extract_url_authority(url, "https://") {
+        if let Some((host, port)) = split_host_port(authority) {
+            let port_ok = port.is_none() || port == Some(443);
+            let host_lower = host.to_ascii_lowercase();
+            if port_ok && ALLOWED_GITHUB_HOSTS.contains(&host_lower.as_str()) {
+                return Ok(());
+            }
+        }
+        return Err(AppError::invalid_input(format!(
+            "Refusing update URL outside allowed GitHub Release hosts: {url}"
+        )));
+    }
+
+    if allow_loopback_http {
+        if let Some(authority) = extract_url_authority(url, "http://") {
+            if let Some((host, _port)) = split_host_port(authority) {
+                let host_lower = host.to_ascii_lowercase();
+                if host_lower == "127.0.0.1" || host_lower == "localhost" {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
     Err(AppError::invalid_input(format!(
-        "Refusing insecure non-HTTPS update URL: {url}"
+        "Refusing insecure or disallowed update URL: {url}"
     )))
 }
 
@@ -425,7 +525,7 @@ fn resolve_github_token() -> Option<Zeroizing<String>> {
     for var in ["GITHUB_TOKEN", "GH_TOKEN"] {
         if let Ok(val) = env::var(var) {
             let trimmed = val.trim();
-            if !trimmed.is_empty() && !trimmed.contains('\n') && !trimmed.contains('\r') {
+            if !trimmed.is_empty() && !trimmed.chars().any(|c| c.is_ascii_control()) {
                 return Some(Zeroizing::new(trimmed.to_string()));
             }
         }
@@ -433,30 +533,56 @@ fn resolve_github_token() -> Option<Zeroizing<String>> {
     None
 }
 
-fn curl_escape(raw: &str) -> String {
-    raw.replace('\\', "\\\\").replace('"', "\\\"")
+fn curl_escape(raw: &str) -> Zeroizing<String> {
+    Zeroizing::new(raw.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-fn http_get_text(url: &str, allow_loopback_http: bool, send_github_headers: bool) -> Result<String> {
-    validate_update_url(url, allow_loopback_http)?;
-    let token = if send_github_headers {
+fn apply_proxy_policy(cmd: &mut Command, clear_proxy_env: bool) {
+    if clear_proxy_env {
+        cmd.env("NO_PROXY", "127.0.0.1,localhost");
+        for k in [
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+        ] {
+            cmd.env_remove(k);
+        }
+    }
+}
+
+fn http_get_text(
+    url: &str,
+    runtime: &UpdateRuntime,
+    send_github_headers: bool,
+) -> Result<String> {
+    validate_update_url(url, runtime.allow_loopback_http)?;
+    let token = if send_github_headers && !runtime.allow_loopback_http {
         resolve_github_token()
     } else {
         None
     };
 
+    let max_size_str = MAX_METADATA_BYTES.to_string();
     let mut cmd = Command::new(curl_bin());
     cmd.args([
+        "-q",
         "-sS",
         "-L",
+        "--max-redirs",
+        "5",
         "-H",
         "User-Agent: allkey-cli",
         "--max-time",
         "30",
+        "--max-filesize",
+        &max_size_str,
         "-w",
-        "\n%{http_code}",
+        "\n%{http_code}\n%{url_effective}",
     ]);
-    if !allow_loopback_http {
+    if !runtime.allow_loopback_http {
         cmd.args(["--proto", "=https", "--proto-redir", "=https"]);
     }
     if send_github_headers {
@@ -467,6 +593,7 @@ fn http_get_text(url: &str, allow_loopback_http: bool, send_github_headers: bool
             "X-GitHub-Api-Version: 2022-11-28",
         ]);
     }
+    apply_proxy_policy(&mut cmd, runtime.clear_proxy_env);
     if token.is_some() {
         cmd.args(["-K", "-"]).stdin(Stdio::piped());
     } else {
@@ -480,28 +607,51 @@ fn http_get_text(url: &str, allow_loopback_http: bool, send_github_headers: bool
 
     if let Some(tok) = token {
         if let Some(mut stdin) = child.stdin.take() {
-            let cfg_line = Zeroizing::new(format!(
-                "header = \"Authorization: Bearer {}\"\n",
-                curl_escape(&tok)
-            ));
+            let escaped = curl_escape(&tok);
+            let cfg_line = Zeroizing::new(format!("header = \"Authorization: Bearer {}\"\n", escaped.as_str()));
             stdin
                 .write_all(cfg_line.as_bytes())
                 .map_err(|e| AppError::io("Failed sending auth header to curl", e))?;
         }
     }
 
-    let out = child
-        .wait_with_output()
+    // Read stdout with a hard cap so chunked responses on older curl (< 8.4) cannot buffer unbounded memory.
+    let mut stdout_buf = Vec::new();
+    let read_cap = MAX_METADATA_BYTES + 2048;
+    if let Some(stdout) = child.stdout.take() {
+        stdout
+            .take(read_cap + 1)
+            .read_to_end(&mut stdout_buf)
+            .map_err(|e| AppError::io("Failed reading curl stdout", e))?;
+    }
+    let mut stderr_buf = Vec::new();
+    if let Some(stderr) = child.stderr.take() {
+        stderr
+            .take(64 * 1024)
+            .read_to_end(&mut stderr_buf)
+            .map_err(|e| AppError::io("Failed reading curl stderr", e))?;
+    }
+    if stdout_buf.len() as u64 > read_cap {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(AppError::command(format!(
+            "Response from {url} exceeded maximum allowed metadata size ({MAX_METADATA_BYTES} bytes)"
+        )));
+    }
+    let status_exit = child
+        .wait()
         .map_err(|e| AppError::command(format!("Failed waiting for curl: {e}")))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
+    if !status_exit.success() {
+        let stderr = String::from_utf8_lossy(&stderr_buf);
         return Err(AppError::command(format!(
             "Failed fetching {url}: {}",
             stderr.trim()
         )));
     }
-    let raw = String::from_utf8_lossy(&out.stdout);
-    let (body, status_str) = raw.rsplit_once('\n').unwrap_or(("", raw.trim()));
+    let raw = String::from_utf8_lossy(&stdout_buf);
+    let (body_and_code, effective_url) = raw.rsplit_once('\n').unwrap_or(("", ""));
+    let (body, status_str) = body_and_code.rsplit_once('\n').unwrap_or(("", body_and_code.trim()));
+    validate_update_url(effective_url.trim(), runtime.allow_loopback_http)?;
     let status: u16 = status_str.trim().parse().unwrap_or(0);
     if !(200..300).contains(&status) {
         return Err(AppError::command(format!(
@@ -509,27 +659,41 @@ fn http_get_text(url: &str, allow_loopback_http: bool, send_github_headers: bool
             body.trim()
         )));
     }
+    if body.len() as u64 > MAX_METADATA_BYTES {
+        return Err(AppError::command(format!(
+            "Response from {url} exceeded maximum allowed metadata size ({MAX_METADATA_BYTES} bytes)"
+        )));
+    }
     Ok(body.to_string())
 }
 
-fn http_download_file(url: &str, dest: &Path, allow_loopback_http: bool) -> Result<()> {
-    validate_update_url(url, allow_loopback_http)?;
+fn http_download_file(url: &str, dest: &Path, runtime: &UpdateRuntime) -> Result<()> {
+    validate_update_url(url, runtime.allow_loopback_http)?;
+    let max_size_str = MAX_ARCHIVE_BYTES.to_string();
     let mut cmd = Command::new(curl_bin());
     cmd.args([
+        "-q",
         "-fsSL",
+        "--max-redirs",
+        "5",
         "-H",
         "User-Agent: allkey-cli",
         "--max-time",
         "120",
+        "--max-filesize",
+        &max_size_str,
+        "-w",
+        "%{url_effective}",
         "-o",
     ]);
     cmd.arg(dest);
-    if !allow_loopback_http {
+    if !runtime.allow_loopback_http {
         cmd.args(["--proto", "=https", "--proto-redir", "=https"]);
     }
+    apply_proxy_policy(&mut cmd, runtime.clear_proxy_env);
     cmd.arg(url)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
     let out = cmd
@@ -542,20 +706,41 @@ fn http_download_file(url: &str, dest: &Path, allow_loopback_http: bool) -> Resu
             stderr.trim()
         )));
     }
+    let effective_url = String::from_utf8_lossy(&out.stdout);
+    if let Err(e) = validate_update_url(effective_url.trim(), runtime.allow_loopback_http) {
+        let _ = fs::remove_file(dest);
+        return Err(e);
+    }
+    let meta = fs::symlink_metadata(dest).map_err(|e| {
+        AppError::io(
+            &format!("Failed inspecting downloaded archive {}", dest.display()),
+            e,
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(AppError::new(
+            "unsafe_archive",
+            format!("Downloaded path {} is not a regular file", dest.display()),
+        ));
+    }
+    if meta.len() > MAX_ARCHIVE_BYTES {
+        return Err(AppError::command(format!(
+            "Downloaded archive exceeded maximum allowed size ({MAX_ARCHIVE_BYTES} bytes)"
+        )));
+    }
     Ok(())
 }
 
 fn fetch_release(
-    api_base: &str,
     requested_version: Option<&SemVer>,
-    allow_loopback_http: bool,
+    runtime: &UpdateRuntime,
 ) -> Result<GithubRelease> {
-    let base = api_base.trim_end_matches('/');
+    let base = runtime.api_base.trim_end_matches('/');
     let url = match requested_version {
         Some(ver) => format!("{base}/releases/tags/{}", ver.tag_string()),
         None => format!("{base}/releases/latest"),
     };
-    let body = http_get_text(&url, allow_loopback_http, true)?;
+    let body = http_get_text(&url, runtime, true)?;
     let release: GithubRelease = serde_json::from_str(&body).map_err(|e| {
         AppError::command(format!("Failed parsing GitHub Release metadata JSON: {e}"))
     })?;
@@ -567,20 +752,49 @@ fn fetch_release(
     Ok(release)
 }
 
+fn unique_nonce(attempt: u32) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut hasher = Sha256::new();
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(attempt.to_le_bytes());
+    let digest = hex::encode(hasher.finalize());
+    digest[..16].to_string()
+}
+
 struct TempDirGuard {
     path: PathBuf,
 }
 
 impl TempDirGuard {
     fn create(prefix: &str) -> Result<Self> {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
-        fs::create_dir_all(&dir)
-            .map_err(|e| AppError::io(&format!("Failed creating temp dir {}", dir.display()), e))?;
-        Ok(Self { path: dir })
+        let base = env::temp_dir();
+        for attempt in 0..32u32 {
+            let dir = base.join(format!("{prefix}-{}-{}", std::process::id(), unique_nonce(attempt)));
+            let mut builder = DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self { path: dir }),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(AppError::io(
+                        &format!("Failed creating temp dir {}", dir.display()),
+                        e,
+                    ));
+                }
+            }
+        }
+        Err(AppError::io(
+            "Failed creating unique temporary directory after multiple attempts",
+            io::Error::new(io::ErrorKind::AlreadyExists, "temp dir name collision"),
+        ))
     }
 }
 
@@ -613,8 +827,53 @@ impl Drop for TempFileGuard {
     }
 }
 
+fn create_new_private_file(path: &Path, unix_mode: u32) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(unix_mode).custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = unix_mode;
+    }
+    opts.open(path)
+}
+
+fn open_regular_file_nofollow(path: &Path) -> Result<File> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        AppError::io(&format!("Failed inspecting file {}", path.display()), e)
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(AppError::new(
+            "unsafe_archive",
+            format!(
+                "Refusing non-regular file (symlink/directory/special) at {}",
+                path.display()
+            ),
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+        .map_err(|e| AppError::io(&format!("Failed opening {}", path.display()), e))
+}
+
 fn extract_archive(archive_path: &Path, kind: ArchiveKind, extract_dir: &Path) -> Result<()> {
-    fs::create_dir_all(extract_dir).map_err(|e| {
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(extract_dir).map_err(|e| {
         AppError::io(
             &format!("Failed creating extract directory {}", extract_dir.display()),
             e,
@@ -646,7 +905,7 @@ fn extract_archive(archive_path: &Path, kind: ArchiveKind, extract_dir: &Path) -
             #[cfg(target_os = "windows")]
             {
                 let script = format!(
-                    "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+                    "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force -ErrorAction Stop",
                     archive_path.display().to_string().replace('\'', "''"),
                     extract_dir.display().to_string().replace('\'', "''"),
                 );
@@ -695,38 +954,6 @@ fn extract_archive(archive_path: &Path, kind: ArchiveKind, extract_dir: &Path) -
     }
 }
 
-fn verify_candidate_binary(candidate: &Path, expected_version: &SemVer) -> Result<()> {
-    let out = Command::new(candidate)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| {
-            AppError::command(format!(
-                "Downloaded binary failed smoke test ({}): {e}",
-                candidate.display()
-            ))
-        })?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(AppError::command(format!(
-            "Downloaded binary exited with status {} during --version check: {}",
-            out.status,
-            stderr.trim()
-        )));
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let expected = expected_version.canonical_string();
-    if !stdout.contains(&expected) {
-        return Err(AppError::command(format!(
-            "Downloaded binary reported '{}' instead of expected version '{expected}'",
-            stdout.trim()
-        )));
-    }
-    Ok(())
-}
-
 fn query_binary_version(bin_path: &Path) -> Option<String> {
     let out = Command::new(bin_path)
         .arg("--version")
@@ -739,59 +966,118 @@ fn query_binary_version(bin_path: &Path) -> Option<String> {
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let last_token = text.split_whitespace().last()?.trim();
-    SemVer::parse(last_token)
+    let trimmed = text.trim();
+    let mut parts = trimmed.split_whitespace();
+    let first = parts.next()?;
+    let second = parts.next()?;
+    if first != "allkey" || parts.next().is_some() {
+        return None;
+    }
+    SemVer::parse(second)
         .ok()
         .map(|v| v.canonical_string())
 }
 
-fn stage_and_replace_binary(extracted_bin: &Path, target_bin: &Path, expected: &SemVer) -> Result<()> {
+fn verify_candidate_binary(candidate: &Path, expected_version: &SemVer) -> Result<()> {
+    let expected = expected_version.canonical_string();
+    let reported = query_binary_version(candidate);
+    if reported.as_deref() != Some(expected.as_str()) {
+        return Err(AppError::command(format!(
+            "Downloaded binary failed --version smoke check: expected 'allkey {expected}', got '{}'",
+            reported.as_deref().unwrap_or("<invalid or failed>")
+        )));
+    }
+    Ok(())
+}
+
+fn stage_and_replace_binary(
+    extracted_bin: &Path,
+    target_bin: &Path,
+    expected: &SemVer,
+) -> Result<()> {
     let parent = target_bin.parent().ok_or_else(|| {
         AppError::io(
             "Cannot determine parent directory of target executable",
-            std::io::Error::new(std::io::ErrorKind::NotFound, "missing parent directory"),
+            io::Error::new(io::ErrorKind::NotFound, "missing parent directory"),
         )
     })?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
     let file_name = target_bin
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("allkey");
-    let staging_path = parent.join(format!(".{file_name}.update-{}-{nanos}.tmp", std::process::id()));
 
-    fs::copy(extracted_bin, &staging_path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::PermissionDenied {
-            AppError::new(
-                "permission_denied",
-                format!(
-                    "Permission denied writing to {}. Re-run with elevated permissions (e.g. sudo) \
-                     or move allkey into a user-writable directory such as ~/.local/bin.",
-                    parent.display()
-                ),
-            )
-        } else {
-            AppError::io(
-                &format!("Failed staging new binary at {}", staging_path.display()),
-                e,
-            )
+    let mut src = open_regular_file_nofollow(extracted_bin)?;
+
+    let mut staging_pair: Option<(PathBuf, File)> = None;
+    let staging_suffix = if cfg!(windows) { ".tmp.exe" } else { ".tmp" };
+    for attempt in 0..32u32 {
+        let candidate = parent.join(format!(
+            ".{file_name}.update-{}-{}{staging_suffix}",
+            std::process::id(),
+            unique_nonce(attempt)
+        ));
+        match create_new_private_file(&candidate, 0o700) {
+            Ok(f) => {
+                staging_pair = Some((candidate, f));
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                return Err(AppError::new(
+                    "permission_denied",
+                    format!(
+                        "Permission denied writing to {}. Re-run with elevated permissions (e.g. sudo) \
+                         or move allkey into a user-writable directory such as ~/.local/bin.",
+                        parent.display()
+                    ),
+                ));
+            }
+            Err(e) => {
+                return Err(AppError::io(
+                    &format!("Failed staging new binary at {}", candidate.display()),
+                    e,
+                ));
+            }
         }
+    }
+    let (staging_path, mut dst) = staging_pair.ok_or_else(|| {
+        AppError::io(
+            "Failed creating unique staging file after multiple attempts",
+            io::Error::new(io::ErrorKind::AlreadyExists, "staging file collision"),
+        )
     })?;
 
     let mut staging_guard = TempFileGuard::new(staging_path.clone());
 
+    io::copy(&mut src, &mut dst).map_err(|e| {
+        AppError::io(
+            &format!("Failed writing staged binary {}", staging_path.display()),
+            e,
+        )
+    })?;
+    dst.sync_all().map_err(|e| {
+        AppError::io(
+            &format!("Failed flushing staged binary {}", staging_path.display()),
+            e,
+        )
+    })?;
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&staging_path, fs::Permissions::from_mode(0o755)).map_err(|e| {
-            AppError::io(
-                &format!("Failed setting 0755 permissions on {}", staging_path.display()),
-                e,
-            )
-        })?;
+        dst.set_permissions(fs::Permissions::from_mode(0o755))
+            .map_err(|e| {
+                AppError::io(
+                    &format!(
+                        "Failed setting 0755 permissions on {}",
+                        staging_path.display()
+                    ),
+                    e,
+                )
+            })?;
     }
+    drop(dst);
+    drop(src);
 
     verify_candidate_binary(&staging_path, expected)?;
 
@@ -801,7 +1087,10 @@ fn stage_and_replace_binary(extracted_bin: &Path, target_bin: &Path, expected: &
         let _ = fs::remove_file(&backup_path);
         fs::rename(target_bin, &backup_path).map_err(|e| {
             AppError::io(
-                &format!("Failed moving current executable {} aside", target_bin.display()),
+                &format!(
+                    "Failed moving current executable {} aside",
+                    target_bin.display()
+                ),
                 e,
             )
         })?;
@@ -834,48 +1123,60 @@ fn check_target_dir_writable(target_bin: &Path) -> Result<()> {
     let parent = target_bin.parent().ok_or_else(|| {
         AppError::io(
             "Cannot determine parent directory of executable",
-            std::io::Error::new(std::io::ErrorKind::NotFound, "missing parent directory"),
+            io::Error::new(io::ErrorKind::NotFound, "missing parent directory"),
         )
     })?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let probe = parent.join(format!(".allkey-write-probe-{}-{nanos}", std::process::id()));
-    match File::create(&probe) {
-        Ok(_) => {
-            let _ = fs::remove_file(&probe);
-            Ok(())
+    for attempt in 0..32u32 {
+        let probe = parent.join(format!(
+            ".allkey-write-probe-{}-{}",
+            std::process::id(),
+            unique_nonce(attempt)
+        ));
+        match create_new_private_file(&probe, 0o600) {
+            Ok(f) => {
+                drop(f);
+                let _ = fs::remove_file(&probe);
+                return Ok(());
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                return Err(AppError::new(
+                    "permission_denied",
+                    format!(
+                        "Cannot write to {} (permission denied). Re-run with elevated permissions (e.g. sudo) \
+                         or move allkey into a user-writable directory such as ~/.local/bin.",
+                        parent.display()
+                    ),
+                ));
+            }
+            Err(e) => {
+                return Err(AppError::io(
+                    &format!("Cannot write to target directory {}", parent.display()),
+                    e,
+                ));
+            }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(AppError::new(
-            "permission_denied",
-            format!(
-                "Cannot write to {} (permission denied). Re-run with elevated permissions (e.g. sudo) \
-                 or move allkey into a user-writable directory such as ~/.local/bin.",
-                parent.display()
-            ),
-        )),
-        Err(e) => Err(AppError::io(
-            &format!("Cannot write to target directory {}", parent.display()),
-            e,
-        )),
     }
+    Err(AppError::io(
+        "Failed creating write probe in target directory after multiple attempts",
+        io::Error::new(io::ErrorKind::AlreadyExists, "write probe collision"),
+    ))
 }
 
-fn resolve_brew_binary(homebrew_prefix: Option<&Path>) -> Result<PathBuf> {
-    if let Ok(override_bin) = env::var("ALLKEY_UPDATE_BREW_BIN") {
-        let trimmed = override_bin.trim();
-        if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed));
-        }
+fn resolve_brew_binary(
+    homebrew_prefix: Option<&Path>,
+    brew_override: Option<&Path>,
+) -> PathBuf {
+    if let Some(override_bin) = brew_override {
+        return override_bin.to_path_buf();
     }
     if let Some(prefix) = homebrew_prefix {
         let candidate = prefix.join("bin").join("brew");
         if candidate.is_file() {
-            return Ok(candidate);
+            return candidate;
         }
     }
-    Ok(PathBuf::from("brew"))
+    PathBuf::from("brew")
 }
 
 fn detect_homebrew_formula(brew_bin: &Path) -> String {
@@ -904,6 +1205,7 @@ fn update_via_homebrew(
     current_ver: &SemVer,
     latest_ver: &SemVer,
     latest_tag: &str,
+    runtime: &UpdateRuntime,
     opts: &UpdateOptions,
 ) -> Result<UpdateReport> {
     if opts.version.is_some() {
@@ -913,9 +1215,13 @@ fn update_via_homebrew(
         ));
     }
 
-    let brew_bin = resolve_brew_binary(info.homebrew_prefix.as_deref())?;
+    let brew_bin = resolve_brew_binary(
+        info.homebrew_prefix.as_deref(),
+        runtime.brew_bin_override.as_deref(),
+    );
     let formula = detect_homebrew_formula(&brew_bin);
-    let hint = format!("brew upgrade {formula}");
+    let brew_action = if opts.force { "reinstall" } else { "upgrade" };
+    let hint = format!("brew {brew_action} {formula}");
 
     let needs_update = opts.force || current_ver < latest_ver;
     if !needs_update {
@@ -960,11 +1266,7 @@ fn update_via_homebrew(
     }
 
     let mut cmd = Command::new(&brew_bin);
-    if opts.force {
-        cmd.args(["reinstall", &formula]);
-    } else {
-        cmd.args(["upgrade", &formula]);
-    }
+    cmd.args([brew_action, &formula]);
     cmd.stdin(Stdio::null());
     if opts.quiet_subprocess {
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -1035,11 +1337,13 @@ fn update_via_direct(
     current_ver: &SemVer,
     release: &GithubRelease,
     target_ver: &SemVer,
-    allow_loopback_http: bool,
+    runtime: &UpdateRuntime,
     opts: &UpdateOptions,
 ) -> Result<UpdateReport> {
     let platform = platform_asset_for(env::consts::OS, env::consts::ARCH)?;
-    let needs_update = opts.force || current_ver < target_ver || opts.version.is_some() && current_ver != target_ver;
+    let needs_update = opts.force
+        || current_ver < target_ver
+        || (opts.version.is_some() && current_ver != target_ver);
 
     if !needs_update {
         return Ok(UpdateReport {
@@ -1083,7 +1387,7 @@ fn update_via_direct(
         });
     }
 
-    // Refuse overwriting a Homebrew Cellar binary directly unless user really insists via --method direct
+    // Unconditionally refuse to overwrite a Homebrew Cellar binary directly.
     if info.channel == InstallChannel::Homebrew {
         return Err(AppError::invalid_input(
             "Refusing to overwrite a Homebrew Cellar binary directly (this corrupts Homebrew metadata). \
@@ -1120,17 +1424,13 @@ fn update_via_direct(
     check_target_dir_writable(target_bin)?;
 
     // Fetch and parse SHA256SUMS.txt
-    let sums_text = http_get_text(&sums_asset.browser_download_url, allow_loopback_http, false)?;
+    let sums_text = http_get_text(&sums_asset.browser_download_url, runtime, false)?;
     let expected_sha256 = parse_sha256sums(&sums_text, platform.archive_name)?;
 
-    // Download archive into temp dir and verify SHA-256
+    // Download archive into private temp dir and verify SHA-256
     let work_dir = TempDirGuard::create("allkey-update")?;
     let archive_path = work_dir.path.join(platform.archive_name);
-    http_download_file(
-        &archive_asset.browser_download_url,
-        &archive_path,
-        allow_loopback_http,
-    )?;
+    http_download_file(&archive_asset.browser_download_url, &archive_path, runtime)?;
 
     let actual_sha256 = compute_file_sha256(&archive_path)?;
     if actual_sha256 != expected_sha256 {
@@ -1143,15 +1443,24 @@ fn update_via_direct(
         ));
     }
 
-    // Extract archive and atomically replace binary after smoke test
+    // Extract archive, verify the extracted target is a regular file (not a symlink), and swap atomically
     let extract_dir = work_dir.path.join("extracted");
     extract_archive(&archive_path, platform.archive_kind, &extract_dir)?;
     let extracted_bin = extract_dir.join(platform.inner_binary);
-    if !extracted_bin.is_file() {
-        return Err(AppError::not_found(format!(
+    let extracted_meta = fs::symlink_metadata(&extracted_bin).map_err(|_| {
+        AppError::not_found(format!(
             "Extracted archive {} did not contain expected binary '{}'",
             platform.archive_name, platform.inner_binary
-        )));
+        ))
+    })?;
+    if !extracted_meta.file_type().is_file() {
+        return Err(AppError::new(
+            "unsafe_archive",
+            format!(
+                "Extracted entry '{}' in {} is not a regular file",
+                platform.inner_binary, platform.archive_name
+            ),
+        ));
     }
 
     stage_and_replace_binary(&extracted_bin, target_bin, target_ver)?;
@@ -1178,47 +1487,21 @@ fn update_via_direct(
     })
 }
 
-fn resolve_target_executable() -> Result<(PathBuf, PathBuf)> {
-    if let Ok(override_exe) = env::var("ALLKEY_UPDATE_TARGET_BIN") {
-        let trimmed = override_exe.trim();
-        if !trimmed.is_empty() {
-            let exe = PathBuf::from(trimmed);
-            let canonical = fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
-            return Ok((exe, canonical));
-        }
-    }
-    let exe = env::current_exe()
-        .map_err(|e| AppError::io("Failed determining current allkey executable path", e))?;
-    let canonical = fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
-    Ok((exe, canonical))
-}
-
-fn resolve_current_version() -> Result<SemVer> {
-    if let Ok(override_ver) = env::var("ALLKEY_UPDATE_CURRENT_VERSION") {
-        let trimmed = override_ver.trim();
-        if !trimmed.is_empty() {
-            return SemVer::parse(trimmed);
-        }
-    }
-    SemVer::parse(env!("CARGO_PKG_VERSION"))
-}
-
-fn resolve_api_base() -> (String, bool) {
-    if let Ok(override_base) = env::var("ALLKEY_UPDATE_API_BASE") {
-        let trimmed = override_base.trim();
-        if !trimmed.is_empty() {
-            let allow_loopback = is_loopback_http(trimmed);
-            return (trimmed.to_string(), allow_loopback);
-        }
-    }
-    (DEFAULT_RELEASE_API_BASE.to_string(), false)
-}
-
 pub fn run_update(opts: &UpdateOptions) -> Result<UpdateReport> {
-    let (exe_path, canonical_path) = resolve_target_executable()?;
-    let cargo_home = resolve_cargo_home();
-    let info = detect_install_channel(&exe_path, &canonical_path, cargo_home.as_deref());
-    let current_ver = resolve_current_version()?;
+    let runtime = UpdateRuntime::production()?;
+    run_update_with_runtime(opts, &runtime)
+}
+
+pub fn run_update_with_runtime(
+    opts: &UpdateOptions,
+    runtime: &UpdateRuntime,
+) -> Result<UpdateReport> {
+    let info = detect_install_channel(
+        &runtime.executable_path,
+        &runtime.canonical_path,
+        runtime.cargo_home.as_deref(),
+    );
+    let current_ver = &runtime.current_version;
     let requested_ver = match opts.version.as_deref() {
         Some(raw) => Some(SemVer::parse(raw)?),
         None => None,
@@ -1240,30 +1523,29 @@ pub fn run_update(opts: &UpdateOptions) -> Result<UpdateReport> {
         ));
     }
 
-    let (api_base, allow_loopback_http) = resolve_api_base();
-    let release = fetch_release(&api_base, requested_ver.as_ref(), allow_loopback_http)?;
+    let release = fetch_release(requested_ver.as_ref(), runtime)?;
     let target_ver = SemVer::parse(&release.tag_name)?;
 
     match opts.method {
         UpdateMethod::Homebrew => {
-            update_via_homebrew(&info, &current_ver, &target_ver, &release.tag_name, opts)
+            update_via_homebrew(&info, current_ver, &target_ver, &release.tag_name, runtime, opts)
         }
-        UpdateMethod::Direct => update_via_direct(
-            &info,
-            &current_ver,
-            &release,
-            &target_ver,
-            allow_loopback_http,
-            opts,
-        ),
+        UpdateMethod::Direct => {
+            update_via_direct(&info, current_ver, &release, &target_ver, runtime, opts)
+        }
         UpdateMethod::Auto => match info.channel {
-            InstallChannel::Homebrew => {
-                update_via_homebrew(&info, &current_ver, &target_ver, &release.tag_name, opts)
-            }
+            InstallChannel::Homebrew => update_via_homebrew(
+                &info,
+                current_ver,
+                &target_ver,
+                &release.tag_name,
+                runtime,
+                opts,
+            ),
             InstallChannel::Cargo => {
                 let needs_update = opts.force
-                    || current_ver < target_ver
-                    || (opts.version.is_some() && current_ver != target_ver);
+                    || *current_ver < target_ver
+                    || (opts.version.is_some() && *current_ver != target_ver);
                 let hint = "cargo install allkey --locked".to_string();
                 let (status, message) = if !needs_update {
                     (
@@ -1308,14 +1590,9 @@ pub fn run_update(opts: &UpdateOptions) -> Result<UpdateReport> {
                     message,
                 })
             }
-            InstallChannel::Direct => update_via_direct(
-                &info,
-                &current_ver,
-                &release,
-                &target_ver,
-                allow_loopback_http,
-                opts,
-            ),
+            InstallChannel::Direct => {
+                update_via_direct(&info, current_ver, &release, &target_ver, runtime, opts)
+            }
         },
     }
 }
@@ -1346,6 +1623,30 @@ mod tests {
         assert!(SemVer::parse("not-a-version").is_err());
         assert!(SemVer::parse("../etc/passwd").is_err());
         assert!(SemVer::parse("0.5").is_err());
+    }
+
+    #[test]
+    fn test_validate_update_url_host_pinning() {
+        // Allowed official GitHub Release hosts
+        assert!(validate_update_url("https://api.github.com/repos/jqlong17/allkey/releases/latest", false).is_ok());
+        assert!(validate_update_url("https://github.com/jqlong17/allkey/releases/download/v0.6.0/SHA256SUMS.txt", false).is_ok());
+        assert!(validate_update_url("https://objects.githubusercontent.com/github-production-release-asset/foo", false).is_ok());
+        assert!(validate_update_url("https://release-assets.githubusercontent.com/github-production-release-asset/foo", false).is_ok());
+        assert!(validate_update_url("https://API.GITHUB.COM:443/repos/jqlong17/allkey/releases/latest", false).is_ok());
+
+        // Rejected untrusted hosts, schemes, ports, and userinfo tricks
+        assert!(validate_update_url("https://evil.example.com/releases/latest", false).is_err());
+        assert!(validate_update_url("https://api.github.com.evil.com/releases/latest", false).is_err());
+        assert!(validate_update_url("https://api.github.com@evil.com/releases/latest", false).is_err());
+        assert!(validate_update_url("https://api.github.com:8443/releases/latest", false).is_err());
+        assert!(validate_update_url("http://api.github.com/repos/jqlong17/allkey/releases/latest", false).is_err());
+        assert!(validate_update_url("http://127.0.0.1:8080/releases/latest", false).is_err());
+        assert!(validate_update_url("file:///etc/passwd", false).is_err());
+
+        // Loopback HTTP allowed only when explicitly opted in by test runtime
+        assert!(validate_update_url("http://127.0.0.1:8080/releases/latest", true).is_ok());
+        assert!(validate_update_url("http://localhost:8080/releases/latest", true).is_ok());
+        assert!(validate_update_url("http://evil.example.com/releases/latest", true).is_err());
     }
 
     #[test]

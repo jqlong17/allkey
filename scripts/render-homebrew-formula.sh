@@ -17,6 +17,11 @@ if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
   exit 1
 fi
 
+if [[ ! "$GITHUB_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+  echo "Invalid GitHub repository slug: $GITHUB_REPO" >&2
+  exit 1
+fi
+
 if [[ ! -f "$SUMS_FILE" ]]; then
   echo "SHA256SUMS file not found: $SUMS_FILE" >&2
   exit 1
@@ -90,7 +95,7 @@ class Allkey < Formula
     elsif OS.linux? && Hardware::CPU.arm?
       bin.install "allkey-linux-arm64" => "allkey"
     else
-      odie "Prebuilt binary is available for macOS arm64 and Linux x86_64/arm64; build from source with `cargo install allkey --locked`."
+      odie "Prebuilt binary is available for macOS arm64 and Linux x86_64/arm64; build from source with \`cargo install allkey --locked\`."
     end
   end
 
