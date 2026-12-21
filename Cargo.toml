@@ -9,7 +9,7 @@ repository = "https://github.com/jqlong17/allkey"
 license = "MIT"
 keywords = ["cli", "secrets", "age", "ai-agent", "mcp"]
 categories = ["command-line-utilities", "cryptography"]
-exclude = ["assets/*", ".github/*"]
+exclude = ["assets/*", ".github/*", "scripts/*"]
 
 [dependencies]
 age = "0.11"

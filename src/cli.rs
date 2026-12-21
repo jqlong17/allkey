@@ -30,6 +30,7 @@ use crate::session::{
     DEFAULT_TTL_SECS,
 };
 use crate::sync::{sync_dir, sync_git, sync_ssh};
+use crate::update::{run_update, UpdateMethod, UpdateOptions};
 use crate::vault::{
     create_recovery_backup, default_recovery_path, load_vault, save_vault, validate_entry_name,
     VaultData, VaultEntry,
@@ -286,6 +287,24 @@ pub enum Commands {
         /// Sync over SSH/SCP (user@host:/path/to/vault.age)
         #[arg(long, conflicts_with_all = ["dir", "git"])]
         ssh: Option<String>,
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update allkey via Homebrew (if Cellar-installed) or verified GitHub Release binary
+    Update {
+        /// Only check installation channel and latest version without modifying files
+        #[arg(long)]
+        check: bool,
+        /// Target release version or tag (e.g. 0.6.0 or v0.6.0; default: latest)
+        #[arg(long, value_name = "TAG")]
+        version: Option<String>,
+        /// Override automatic channel detection (auto, homebrew, direct)
+        #[arg(long, value_enum, default_value_t = UpdateMethod::Auto)]
+        method: UpdateMethod,
+        /// Reinstall even if current version is already up to date
+        #[arg(long)]
+        force: bool,
         /// Output structured JSON
         #[arg(long)]
         json: bool,
@@ -1078,6 +1097,42 @@ pub fn execute(cli: Cli) -> Result<i32> {
                 );
                 if let Some(bak) = &report.backup {
                     println!("  Backup preserved at: {bak}");
+                }
+            }
+            Ok(0)
+        }
+
+        Commands::Update {
+            check,
+            version,
+            method,
+            force,
+            json: as_json,
+        } => {
+            let report = run_update(&UpdateOptions {
+                check,
+                version,
+                method,
+                force,
+                quiet_subprocess: as_json,
+            })?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                println!("{}", report.message);
+                println!(
+                    "  Channel: {} (method: {}, binary: {})",
+                    report.channel.as_str(),
+                    report.method_used,
+                    report.canonical_path
+                );
+                if let Some(sha) = &report.sha256 {
+                    println!("  SHA-256: {sha}");
+                }
+                if let Some(hint) = &report.command_hint {
+                    if report.status != "updated" && report.status != "up_to_date" {
+                        println!("  Command: {hint}");
+                    }
                 }
             }
             Ok(0)
