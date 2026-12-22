@@ -25,10 +25,11 @@ Any code, docs, or tooling change in this repository **must preserve** these cor
 - `src/notes_blind.rs` — 4-sieve offline extractor and 3-step blind Apple Notes migration (`list` → `mask` → `commit`).
 - `src/notes.rs` & `src/import.rs` — Offline clipboard/file notes parser (`paste`) and local config importers.
 - `src/cloud.rs` & `src/sync.rs` — Zero-knowledge cloud sync (iCloud, private GitHub repo, WebDAV, synced dir) and P2P sync.
+- `src/update.rs` — Dual-channel updater (Homebrew Cellar delegation, Cargo detection, and SHA-256 verified direct GitHub Release atomic self-update).
 - `src/apply.rs`, `src/presets.rs`, `src/scan.rs` — 8 built-in presets, zero-leak local scan, and OS-aware restoration.
 - `SKILL.md` — Universal Agent Skill instructions for Claude Code, Antigravity, Codex, and Cursor.
 - `server.json` & `glama.json` — Standard MCP Registry and Glama directory metadata.
-- `packaging/homebrew/allkey.rb` — Homebrew Formula template for GitHub Releases binaries.
+- `packaging/homebrew/allkey.rb` & `scripts/render-homebrew-formula.sh` — Homebrew Formula template and CI renderer for GitHub Releases binaries.
 
 ## Verification Checklist
 
