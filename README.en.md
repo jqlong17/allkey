@@ -51,13 +51,18 @@ Grab the prebuilt package for your OS from [GitHub Releases](https://github.com/
 
 - **macOS (Apple Silicon)**: `allkey-macos-arm64.tar.gz`
 - **Linux (x86_64)**: `allkey-linux-x86_64.tar.gz`
+- **Linux (ARM64)**: `allkey-linux-arm64.tar.gz`
 - **Windows (x86_64)**: `allkey-windows-x86_64.zip`
 
 ```bash
-# macOS / Linux example (or build from source: cargo build --release --locked)
+# macOS / Linux example (or via Homebrew: `brew tap jqlong17/tap && brew install allkey`, or build from source: `cargo build --release --locked`)
 tar -xzf allkey-macos-arm64.tar.gz
 sudo mv allkey-macos-arm64 /usr/local/bin/allkey
 allkey --version
+
+# Self-update anytime (auto-detects Homebrew Cellar -> `brew upgrade`, Cargo -> `cargo install` hint, or standalone binary -> SHA-256 verified GitHub Release atomic swap)
+allkey update --check
+allkey update
 ```
 
 Building from source on macOS requires Swift and a macOS 14 or newer SDK.
@@ -352,6 +357,7 @@ Trustworthy security tools must be upfront about both their strengths and their 
 | `allkey run [--prompt <mode>] [--non-interactive] [-k <NAME> ...] [--preset <p> ...] [--all] -- <CMD> [ARGS...]` | AI-blind execution: in-memory env injection + 4KB sliding-window redaction |
 | `allkey apply [<preset>\|all] [--dry-run] [--yes] [--json]` | Restore credentials for the current OS (real-TTY confirmation, `.bak` backup, `0600`/`0700`) |
 | `allkey sync [--dir <path> \| --git <repo> \| --ssh <user@host:path>] [--json]` | Peer-to-peer bidirectional sync for encrypted `vault.age` |
+| `allkey update [--check] [--version <tag>] [--method <auto\|homebrew\|direct>] [--force] [--json]` | Dual-channel updater: delegates Homebrew Cellar installs to `brew upgrade`, guides Cargo installs, and atomically updates standalone binaries with mandatory `SHA256SUMS.txt` verification |
 | `allkey mcp` | Start native stdio JSON-RPC 2.0 MCP server (6 zero-plaintext tools) |
 
 ---

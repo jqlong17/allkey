@@ -51,13 +51,18 @@
 
 - **macOS (Apple Silicon)**：`allkey-macos-arm64.tar.gz`
 - **Linux (x86_64)**：`allkey-linux-x86_64.tar.gz`
+- **Linux (ARM64)**：`allkey-linux-arm64.tar.gz`
 - **Windows (x86_64)**：`allkey-windows-x86_64.zip`
 
 ```bash
-# macOS / Linux 安装示例（也可源码编译：cargo build --release --locked）
+# macOS / Linux 安装示例（也可通过 Homebrew：`brew tap jqlong17/tap && brew install allkey`，或源码编译：`cargo build --release --locked`）
 tar -xzf allkey-macos-arm64.tar.gz
 sudo mv allkey-macos-arm64 /usr/local/bin/allkey
 allkey --version
+
+# 后续一键更新（自动识别 Homebrew / Cargo / 独立二进制：Homebrew 走 `brew upgrade`，独立二进制走 SHA-256 校验直连更新）
+allkey update --check
+allkey update
 ```
 
 macOS 从源码构建需要 Swift 编译器和 macOS 14 或更新版本的 SDK。
@@ -352,6 +357,7 @@ allkey recovery
 | `allkey run [--prompt <mode>] [--non-interactive] [-k <NAME> ...] [--preset <p> ...] [--all] -- <CMD> [ARGS...]` | AI 盲用执行：内存注入 + 4KB 滑动窗口防变形打码 |
 | `allkey apply [<preset>\|all] [--dry-run] [--yes] [--json]` | 按当前系统一键装配环境（真 TTY 人工确认、`.bak` 备份、`0600`/`0700`） |
 | `allkey sync [--dir <path> \| --git <repo> \| --ssh <user@host:path>] [--json]` | 点对点双向同步加密单文件 `vault.age` |
+| `allkey update [--check] [--version <tag>] [--method <auto\|homebrew\|direct>] [--force] [--json]` | 双链路自动更新：Homebrew 安装走 `brew upgrade`，独立二进制走 GitHub Releases + `SHA256SUMS.txt` 校验并原子替换（Cargo 安装给出 `cargo install` 指引） |
 | `allkey mcp` | 启动原生 MCP（stdio JSON-RPC 2.0）零明文工具服务 |
 
 ---

@@ -14,4 +14,5 @@ pub mod run;
 pub mod scan;
 pub mod session;
 pub mod sync;
+pub mod update;
 pub mod vault;

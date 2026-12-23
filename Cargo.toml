@@ -1,6 +1,6 @@
 [package]
 name = "allkey"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 description = "One-Stop AI-Blind Secret, VPN & Dev Credential CLI for macOS, Linux, and Windows"
 readme = "README.md"
@@ -9,7 +9,7 @@ repository = "https://github.com/jqlong17/allkey"
 license = "MIT"
 keywords = ["cli", "secrets", "age", "ai-agent", "mcp"]
 categories = ["command-line-utilities", "cryptography"]
-exclude = ["assets/*", ".github/*"]
+exclude = ["assets/*", ".github/*", "scripts/*"]
 
 [dependencies]
 age = "0.11"
