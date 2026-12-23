@@ -67,14 +67,14 @@ pub fn prompt_new_passphrase() -> Result<Zeroizing<String>> {
 /// Resolve passphrase using precedence:
 /// 1. `ALLKEY_PASSPHRASE` environment variable
 /// 2. OS-native / kernel-memory unlocked session cache
-/// 3. Interactive hidden prompt (if `allow_prompt` is true)
+/// 3. Local device verification or hidden prompt (if `allow_prompt` is true)
 pub fn resolve_passphrase(vault_path: &Path, allow_prompt: bool) -> Result<Zeroizing<String>> {
     if let Some(cached) = available_passphrase(vault_path)? {
         return Ok(cached);
     }
 
     if allow_prompt {
-        return prompt_passphrase("Master passphrase: ");
+        return crate::prompt::resolve_interactive_passphrase(vault_path);
     }
 
     Err(vault_locked())

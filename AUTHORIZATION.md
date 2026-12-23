@@ -41,7 +41,7 @@ allkey run --prompt auto -k GITHUB_TOKEN -- gh repo list
 
 - 真实终端要求 stdin 和 stderr 都连接终端。管道中的 stdin 留给子进程。检测到 `SSH_CONNECTION`、`SSH_CLIENT` 或 `SSH_TTY` 时，即使开启 X11 转发也不弹桌面窗口。
 - 设置了 `CI` 时，`auto` 和 `gui` 禁止询问。无人值守任务应明确传 `--non-interactive`，即使分配了 PTY 也不会触发 allkey 授权。环境变量和有效会话仍然可用。
-- 这些模式只控制 `run`。原生 `allkey mcp` 不发起交互授权。`apply` 写盘仍遵守自己的终端和确认要求。
+- 这些模式只控制 `run`。需要主密码的交互式管理命令（如 `set`、`set-file`、`rm`、`list`、`notes mask`）在已绑定的本机桌面终端中也会优先使用系统验证；SSH、CI 或没有交互终端时仍隐藏输入主密码或按原规则失败。原生 `allkey mcp` 不发起交互授权。`apply` 写盘仍遵守自己的终端和确认要求。
 
 ## 桌面上会看到什么
 
@@ -136,7 +136,7 @@ A nonempty `ALLKEY_PASSPHRASE` takes priority over a valid vault session. If nei
 | `gui` | Device verification first | Local password dialog only | Refuse |
 | `never` or `--non-interactive` | No prompt | No prompt | No prompt |
 
-Both stdin and stderr must be terminals for hidden input. Pipes belong to the child. Any of `SSH_CONNECTION`, `SSH_CLIENT` and `SSH_TTY` disables desktop prompts even with X11 forwarding. Setting `CI` disables `auto` and `gui` prompts. Use `--non-interactive` for unattended launches even with a PTY. These options control `run` only. The separate `apply` confirmation rules still apply.
+Both stdin and stderr must be terminals for hidden input. Pipes belong to the child. Any of `SSH_CONNECTION`, `SSH_CLIENT` and `SSH_TTY` disables desktop prompts even with X11 forwarding. Setting `CI` disables `auto` and `gui` prompts. Use `--non-interactive` for unattended launches even with a PTY. These options control `run` only. Interactive management commands that need the master passphrase (such as `set`, `set-file`, `rm`, `list` and `notes mask`) also prefer device verification on an enrolled local desktop terminal, falling back to hidden input elsewhere or in SSH/CI. Native `allkey mcp` never prompts. The separate `apply` confirmation rules still apply.
 
 ### Approve a desktop request
 

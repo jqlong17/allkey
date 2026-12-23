@@ -1,4 +1,5 @@
-//! Durable, opt-in authorization. Never consulted by passphrase or session lookup.
+//! Durable, opt-in authorization. Consulted only by local desktop interactive
+//! prompts, never by env/session lookup or non-interactive paths.
 use crate::error::{AppError, Result};
 use crate::session::{prompt_passphrase, vault_account_id};
 use crate::vault::load_vault;

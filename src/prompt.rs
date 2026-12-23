@@ -1,4 +1,5 @@
-//! Only `run` may opt into desktop prompts with pipes. Piped input belongs to the child.
+//! `run` may opt into desktop prompts with pipes. Interactive management commands
+//! use local device verification when an enrolled local desktop terminal is available.
 use crate::apply::is_interactive_tty;
 use crate::error::{AppError, Result};
 use crate::paths::{cache_dir, ensure_dir_secure, load_config};
@@ -85,6 +86,69 @@ fn unavailable() -> AppError {
         "vault_locked",
         "No local desktop prompt available. Run `allkey unlock` in a terminal.",
     )
+}
+
+/// Resolve a passphrase for an interactive management command. Existing env/session
+/// credentials win; on an enrolled local desktop terminal, use system verification
+/// before falling back to hidden terminal input.
+pub(crate) fn resolve_interactive_passphrase(path: &Path) -> Result<Zeroizing<String>> {
+    if let Some(password) = available_passphrase(path)? {
+        return Ok(password);
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    if command_may_prompt_device(
+        command_terminal(),
+        remote_session(),
+        std::env::var_os("CI").is_some(),
+        path.is_file() && desktop::local_desktop(),
+    ) {
+        let deadline = Instant::now() + TIMEOUT;
+        if device_offered(path, deadline)? {
+            let (_lock, waited) = vault_prompt_lock(path, deadline)?;
+            if let Some(password) = available_passphrase(path)? {
+                return Ok(password);
+            }
+            if waited {
+                return Err(vault_locked());
+            }
+            let description = command_description(path);
+            return device_passphrase(path, &description, deadline);
+        }
+    }
+    prompt_passphrase("Master passphrase: ")
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+fn command_may_prompt_device(terminal: bool, remote: bool, ci: bool, local_desktop: bool) -> bool {
+    terminal && !remote && !ci && local_desktop
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn command_terminal() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal()
+        || std::io::stdout().is_terminal()
+        || std::io::stderr().is_terminal()
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn command_description(path: &Path) -> String {
+    let vault = path.file_name().and_then(|p| p.to_str()).unwrap_or("?");
+    format!(
+        "Unlock this allkey vault for an interactive command\nVault: {}",
+        label(vault)
+    )
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn device_passphrase(
+    path: &Path,
+    description: &str,
+    deadline: Instant,
+) -> Result<Zeroizing<String>> {
+    let reason = format!("{description}\nScope: this command only");
+    let vault = path.to_owned();
+    wait_for_device(deadline, move || crate::device::unlock(&vault, &reason))
 }
 
 pub(crate) fn load_for_run(
@@ -275,23 +339,6 @@ fn request_description(
     all: bool,
 ) -> String {
     // Keep untrusted labels out of markup, control sequences and pinentry commands.
-    fn label(text: &str) -> String {
-        let mut safe: String = text
-            .chars()
-            .take(48)
-            .map(|c| {
-                if c.is_alphanumeric() || "._-+".contains(c) {
-                    c
-                } else {
-                    '?'
-                }
-            })
-            .collect();
-        if text.chars().nth(48).is_some() {
-            safe.push_str("...");
-        }
-        safe
-    }
     let name = Path::new(program)
         .file_name()
         .and_then(|p| p.to_str())
@@ -313,6 +360,24 @@ fn request_description(
         description.push_str(&format!("Requests: {names}"));
     }
     description
+}
+
+fn label(text: &str) -> String {
+    let mut safe: String = text
+        .chars()
+        .take(48)
+        .map(|c| {
+            if c.is_alphanumeric() || "._-+".contains(c) {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect();
+    if text.chars().nth(48).is_some() {
+        safe.push_str("...");
+    }
+    safe
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
@@ -377,6 +442,24 @@ mod tests {
         }
         assert!(device_reason("tool", false).contains("Run once"));
         assert!(device_reason("tool", true).contains("15 minutes"));
+    }
+
+    #[test]
+    fn management_commands_use_device_only_on_local_desktop_terminals() {
+        assert!(command_may_prompt_device(true, false, false, true));
+        for (terminal, remote, ci, local_desktop) in [
+            (false, false, false, true),
+            (true, true, false, true),
+            (true, false, true, true),
+            (true, false, false, false),
+        ] {
+            assert!(!command_may_prompt_device(
+                terminal,
+                remote,
+                ci,
+                local_desktop
+            ));
+        }
     }
 
     #[test]
