@@ -222,3 +222,55 @@ fn device_status_only_returns_binding_metadata() {
     assert_eq!(payload["status"], "unsupported");
     assert!(!home.path().join(".cache/allkey").exists());
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_session_uses_dpapi_without_powershell_modules() {
+    let home = tempfile::tempdir().unwrap();
+    let cmd = || {
+        let mut command = allkey(home.path());
+        command.env("PSModulePath", home.path()).env("CI", "1");
+        command
+    };
+    let pass = " synthetic session 密码 🔒 ";
+    let init = cmd()
+        .env("ALLKEY_PASSPHRASE", pass)
+        .args(["init", "--no-unlock", "--json"])
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    let unlock = cmd()
+        .env("ALLKEY_PASSPHRASE", pass)
+        .args(["unlock", "--ttl", "900", "--json"])
+        .output()
+        .unwrap();
+    assert!(unlock.status.success());
+    let response: serde_json::Value = serde_json::from_slice(&unlock.stdout).unwrap();
+    assert_eq!(response["backend"], "windows-dpapi");
+    assert!(cmd()
+        .args(["list", "--json"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(cmd()
+        .args(["lock", "--json"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let locked = cmd()
+        .args([
+            "run",
+            "--non-interactive",
+            "--all",
+            "--",
+            "cmd",
+            "/c",
+            "exit",
+        ])
+        .output()
+        .unwrap();
+    assert!(!locked.status.success());
+    assert!(String::from_utf8_lossy(&locked.stderr).contains("vault_locked"));
+}

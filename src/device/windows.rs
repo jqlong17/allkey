@@ -1,4 +1,6 @@
 use super::*;
+#[path = "webauthn.rs"]
+mod webauthn;
 use std::ptr::{from_ref, null_mut};
 use windows_sys::{
     core::{w, PCWSTR},
@@ -18,6 +20,7 @@ use windows_sys::{
 
 pub(super) const BACKEND: Option<&str> = Some("windows-hello");
 const BLOCK: usize = 256;
+const MAX_PASSWORD: usize = BLOCK - 66;
 const CACHE_TYPE: PCWSTR = w!("NgcCacheType");
 const AUTH_MANDATORY: u32 = 1;
 
@@ -186,8 +189,7 @@ fn padding() -> BCRYPT_OAEP_PADDING_INFO {
     }
 }
 
-fn read(account: &str) -> Result<Option<[u8; BLOCK]>> {
-    let name = target(account);
+fn read(name: &[u16]) -> Result<Option<Vec<u8>>> {
     let mut raw = null_mut();
     unsafe {
         if CredReadW(name.as_ptr(), CRED_TYPE_GENERIC, 0, &mut raw) == 0 {
@@ -198,27 +200,35 @@ fn read(account: &str) -> Result<Option<[u8; BLOCK]>> {
             };
         }
         let record = &*raw;
-        let result =
-            if record.CredentialBlobSize as usize == BLOCK && !record.CredentialBlob.is_null() {
-                Ok(Some(*record.CredentialBlob.cast::<[u8; BLOCK]>()))
-            } else {
-                Err(unavailable())
-            };
+        let result = if record.CredentialBlobSize == 0 || record.CredentialBlob.is_null() {
+            Err(unavailable())
+        } else {
+            Ok(Some(
+                std::slice::from_raw_parts(
+                    record.CredentialBlob,
+                    record.CredentialBlobSize as usize,
+                )
+                .to_vec(),
+            ))
+        };
         CredFree(raw.cast());
         result
     }
 }
 
 pub(super) fn enrolled(account: &str) -> Result<bool> {
-    Ok(read(account)?.is_some())
+    Ok(read(&webauthn::target(account))?.is_some() || read(&target(account))?.is_some())
 }
 
 pub(super) fn enroll(account: &str, password: &str) -> Result<()> {
     // RSA-2048 OAEP with SHA-256 limits plaintext to 256 - 2*32 - 2 bytes.
-    if password.len() > BLOCK - 66 {
+    if password.len() > MAX_PASSWORD {
         return Err(AppError::invalid_input(
             "Windows Hello accepts up to 190 UTF-8 bytes",
         ));
+    }
+    if webauthn::supported() {
+        return webauthn::enroll(account, password);
     }
     let provider = Handle::provider()?;
     let name = key_name(account)?;
@@ -273,12 +283,15 @@ fn seal(account: &str, key: &Handle, password: &str) -> Result<()> {
     {
         return Err(unavailable());
     }
-    let mut name = target(account);
+    write(target(account), &mut ciphertext)
+}
+
+fn write(mut name: Vec<u16>, ciphertext: &mut [u8]) -> Result<()> {
     let credential = CREDENTIALW {
         Type: CRED_TYPE_GENERIC,
         TargetName: name.as_mut_ptr(),
         Persist: CRED_PERSIST_LOCAL_MACHINE,
-        CredentialBlobSize: size,
+        CredentialBlobSize: ciphertext.len() as u32,
         CredentialBlob: ciphertext.as_mut_ptr(),
         ..Default::default()
     };
@@ -297,20 +310,42 @@ pub(super) fn unlock_for_window(
     reason: &str,
     parent: usize,
 ) -> Result<Zeroizing<String>> {
-    let ciphertext = read(account)?.ok_or_else(unavailable)?;
+    if let Some(record) = read(&webauthn::target(account))? {
+        return webauthn::unlock(account, &record, parent);
+    }
+    let ciphertext = read(&target(account))?.ok_or_else(unavailable)?;
     let provider = Handle::provider()?;
     let key = provider
         .open(&key_name(account)?)?
         .ok_or_else(unavailable)?;
-    key.decrypt(&ciphertext, reason, parent)
+    key.decrypt(
+        ciphertext
+            .as_slice()
+            .try_into()
+            .map_err(|_| unavailable())?,
+        reason,
+        parent,
+    )
 }
 
 pub(super) fn revoke(account: &str) -> Result<()> {
+    let name = webauthn::target(account);
+    if read(&name)?.is_some() {
+        webauthn::revoke(account)?;
+        return delete(&name);
+    }
+    // Clean up an interrupted enrollment even if no ciphertext was saved.
+    if read(&target(account))?.is_none() && webauthn::supported() && webauthn::revoke(account)? {
+        return Ok(());
+    }
     let provider = Handle::provider()?;
     if let Some(key) = provider.open(&key_name(account)?)? {
         key.delete()?;
     }
-    let name = target(account);
+    delete(&target(account))
+}
+
+fn delete(name: &[u16]) -> Result<()> {
     unsafe {
         if CredDeleteW(name.as_ptr(), CRED_TYPE_GENERIC, 0) == 0
             && GetLastError() != ERROR_NOT_FOUND

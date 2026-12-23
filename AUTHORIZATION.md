@@ -24,6 +24,8 @@ allkey run --prompt auto -k GITHUB_TOKEN -- gh repo list
 2. 在支持的 Mac 或 Windows 电脑上，`enroll` 要求重新隐藏输入主密码。allkey 先验证能打开保险库，再用系统验证试解封，成功后才保存绑定。已有会话和环境变量都不能替代这一步。
 3. 若已有有效会话，示例中的 `run` 会直接执行。想立即体验验证流程，先确认其他任务不再需要本次会话，再执行 `allkey lock`。新建保险库可用 `allkey init --no-unlock` 跳过自动解锁。
 
+**Windows Hello**　创建通行密钥时，选择此 Windows 设备，并完成随后的验证。系统显示的 `allkey.localhost` 是本地标识，allkey 不会访问这个网址。只接受当前设备上不可备份的通行密钥。若系统没有返回 PRF 结果，绑定会失败。撤销时 Windows 可能要求确认删除通行密钥。
+
 不绑定也能一直使用主密码。请保管好主密码，换机、恢复或设备密钥失效时仍然需要它。同步的 `.age` 文件格式不变，绑定不会随文件迁移。
 
 ## 每次 run 怎样决定是否询问
@@ -55,7 +57,7 @@ allkey run --prompt auto -k GITHUB_TOKEN -- gh repo list
 | 平台 | 设备验证 | 限时会话与运行条件 |
 |---|---|---|
 | macOS | macOS 14+ 和 Secure Enclave。CryptoKit HPKE 封装主密码，登录钥匙串保存封装记录。私钥操作要求系统确认用户在场，可用 Touch ID 或系统提供的其他方式 | 会话使用独立的 Keychain 条目，另存到期时间。源码构建需要 Swift 和 macOS 14+ SDK，发布物仍是单个可执行文件 |
-| Windows | 本机控制台和兼容的 Windows Hello 提供程序。不可导出的密钥用于 RSA-OAEP SHA-256 解封，凭据管理器保存密文。主密码上限为 190 个 UTF-8 字节，无法确认强制验证策略时拒绝绑定 | 会话使用当前用户的 DPAPI 加密文件。远程桌面不会打开本机授权窗。设备绑定不承诺 TPM 支持 |
+| Windows | 本机控制台和兼容的 Windows Hello 提供程序。WebAuthn API v6 及以上使用本机通行密钥的 PRF 和 ChaCha20-Poly1305，凭据管理器仅保存密文。旧绑定和旧版 API 使用 RSA-OAEP SHA-256。主密码上限为 190 个 UTF-8 字节 | 会话使用当前用户的 DPAPI 加密文件。远程桌面不会打开本机授权窗。设备绑定不承诺 TPM 支持 |
 | Linux | `device status` 返回 `unsupported`。本地 X11 或 Wayland 桌面需安装 `/usr/bin` 下的 `pinentry-qt`、`pinentry-gnome3` 或 `pinentry-gtk-2` | 优先 Secret Service，查缓存只检索已解锁条目。也可用 `keyutils` 提供的内核密钥环 `keyctl`。无桌面时走终端或预先解锁 |
 
 ### 主动创建或结束会话
@@ -121,6 +123,8 @@ allkey run --prompt auto -k GITHUB_TOKEN -- gh repo list
 2. On a supported Mac or Windows PC, enter the master passphrase again and approve the system request. Enrollment verifies the vault and tests unsealing before saving the binding. A cached session or environment variable cannot authorize enrollment.
 3. If a session is already active, `run` skips the dialog. To try verification immediately, run `allkey lock` once other jobs no longer need that session. For a new vault, `init --no-unlock` skips the initial session.
 
+**Windows Hello**　Choose this Windows device when creating the passkey, then complete the verification prompt. The name `allkey.localhost` is a local identifier. No website is contacted. Enrollment requires a device-bound passkey ineligible for backup and a successful PRF evaluation. Windows may ask you to confirm passkey deletion when revoking.
+
 Keep the master passphrase for recovery and other machines. Sync transfers the standard age vault. Each device needs its own enrollment.
 
 ### How run selects a prompt
@@ -150,7 +154,7 @@ Check the program and vault filenames and up to three key or preset names. Addit
 | Platform | Device verification | Session storage and requirements |
 |---|---|---|
 | macOS | macOS 14+ with Secure Enclave. CryptoKit HPKE seals the passphrase. The login Keychain holds the sealed record. Private key use requires user presence through Touch ID or another system method | A separate Keychain entry and expiry timestamp. Source builds need Swift and a macOS 14+ SDK. Distribution remains a single binary |
-| Windows | Local console with a compatible Windows Hello provider. A nonexportable key opens RSA-OAEP SHA-256 ciphertext stored in Credential Manager. Enrollment checks mandatory authentication and accepts at most 190 UTF-8 bytes | User-scoped DPAPI-encrypted file. Remote Desktop cannot open this prompt. Enrollment makes no TPM guarantee |
+| Windows | Local console with a compatible Windows Hello provider. WebAuthn API v6 and later use a device-bound passkey PRF and ChaCha20-Poly1305. Credential Manager stores only ciphertext. Existing RSA-OAEP SHA-256 bindings and older APIs keep the original path. The passphrase limit is 190 UTF-8 bytes | User-scoped DPAPI-encrypted file. Remote Desktop cannot open this prompt. Enrollment makes no TPM guarantee |
 | Linux | No device enrollment. Local X11 or Wayland sessions need `pinentry-qt`, `pinentry-gnome3` or `pinentry-gtk-2` in `/usr/bin` | Secret Service cache reads search unlocked entries only. The kernel keyring via `keyctl` from `keyutils` is also supported. On headless systems use a terminal or unlock ahead of time |
 
 ### Start and end sessions
