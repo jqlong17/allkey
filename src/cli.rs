@@ -19,9 +19,7 @@ use crate::notes_blind::{
     commit_note_session, list_notes, mask_note_and_create_session, parse_mapping_json,
     NoteMaskSource,
 };
-use crate::paths::{
-    expand_tilde_path, load_config, resolve_vault_path, save_config, AllkeyConfig,
-};
+use crate::paths::{expand_tilde_path, resolve_vault_path};
 use crate::presets::{find_preset, infer_preset_for_key, PRESETS};
 use crate::prompt::{load_for_run, PromptMode};
 use crate::run::run_with_redaction;
@@ -491,15 +489,6 @@ pub fn execute(cli: Cli) -> Result<i32> {
             let passphrase = prompt_new_passphrase()?;
             let mut vault = VaultData::new();
             save_vault(&vault_path, &mut vault, &passphrase)?;
-
-            // If user explicitly passed --vault on init and ALLKEY_VAULT is not overriding, save in config.json
-            if let Some(custom) = cli.vault.as_ref() {
-                if std::env::var("ALLKEY_VAULT").is_err() {
-                    let mut cfg: AllkeyConfig = load_config();
-                    cfg.vault_path = Some(custom.display().to_string());
-                    let _ = save_config(&cfg);
-                }
-            }
 
             let mut unlocked = false;
             let mut unlock_backend: Option<String> = None;

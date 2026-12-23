@@ -2255,3 +2255,80 @@ fn test_v040_notes_mask_clipboard_and_mapping_file() {
     assert_eq!(vault.entries["HF_TOKEN"].value.as_deref(), Some(k_hf.as_str()));
     assert_eq!(vault.entries["HF_TOKEN"].preset.as_deref(), Some("pkg"));
 }
+
+#[test]
+fn test_custom_vault_init_and_write_never_touch_config_or_cloud_sync() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cloud_dir = tmp.path().join("cloud");
+    let custom_vault = tmp.path().join("custom/vault.age");
+    fs::create_dir_all(&home).unwrap();
+    let pass = "custom-vault-isolation-pass";
+
+    let out = allkey_bin()
+        .env("ALLKEY_HOME", &home)
+        .env("ALLKEY_PASSPHRASE", pass)
+        .env("ALLKEY_DISABLE_KEYRING", "1")
+        .args(["init", "--no-unlock", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let out = allkey_bin()
+        .env("ALLKEY_HOME", &home)
+        .args(["cloud", "dir", cloud_dir.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let config_path = home.join(".allkey/config.json");
+    let config_before = fs::read(&config_path).unwrap();
+    let synced_before = fs::read(cloud_dir.join("vault.age")).unwrap();
+
+    // Initializing a custom vault must neither change the configured default vault nor push to cloud.
+    let out = allkey_bin()
+        .env("ALLKEY_HOME", &home)
+        .env("ALLKEY_PASSPHRASE", pass)
+        .env("ALLKEY_DISABLE_KEYRING", "1")
+        .args([
+            "init",
+            "--vault",
+            custom_vault.to_str().unwrap(),
+            "--no-unlock",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(custom_vault.is_file());
+    assert_eq!(fs::read(&config_path).unwrap(), config_before);
+    assert_eq!(fs::read(cloud_dir.join("vault.age")).unwrap(), synced_before);
+
+    // Writes through --vault must not auto-sync the configured cloud vault either.
+    let mut child = allkey_bin()
+        .env("ALLKEY_HOME", &home)
+        .env("ALLKEY_PASSPHRASE", pass)
+        .args([
+            "--vault",
+            custom_vault.to_str().unwrap(),
+            "set",
+            "CUSTOM_ONLY",
+            "--stdin",
+            "--json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"FAKE_CUSTOM_VALUE")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(j.get("cloud_sync").is_none(), "custom vault must not auto-sync: {j}");
+    assert_eq!(fs::read(cloud_dir.join("vault.age")).unwrap(), synced_before);
+    assert_eq!(fs::read(&config_path).unwrap(), config_before);
+}
