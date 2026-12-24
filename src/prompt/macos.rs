@@ -1,11 +1,14 @@
 use super::*;
 use block2::RcBlock;
-use objc2::{rc::autoreleasepool, MainThreadMarker, MainThreadOnly};
+use objc2::{class, msg_send, rc::autoreleasepool, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy,
     NSControlStateValueOn, NSModalPanelRunLoopMode, NSModalResponseAbort, NSSecureTextField,
 };
 use objc2_foundation::{ns_string, NSPoint, NSRect, NSRunLoop, NSSize, NSString, NSTimer};
+
+#[link(name = "QuartzCore", kind = "framework")]
+extern "C" {}
 
 #[link(name = "Security", kind = "framework")]
 extern "C" {
@@ -89,6 +92,10 @@ pub(super) fn ask(
             app.activateIgnoringOtherApps(true);
             let response = alert.runModal();
             timer.invalidate();
+            // Commit the dismissal before device verification or child.wait() blocks the main loop.
+            unsafe {
+                let _: () = msg_send![class!(CATransaction), flush];
+            }
             share = remember.state() == NSControlStateValueOn;
             if use_device && response == NSAlertFirstButtonReturn + 2 {
                 use_device = false;
