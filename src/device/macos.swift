@@ -41,6 +41,29 @@ private func query(_ account: UnsafePointer<CChar>) -> [CFString: Any] {
      kSecAttrAccount: String(cString: account)]
 }
 
+// The record is already sealed to the Secure Enclave, which enforces Touch ID.
+// Refuse to bind the record's Keychain ACL to the ad-hoc binary's CDHash, or every
+// rebuild/release would ask for the login keychain password before Touch ID.
+private func permissiveAccess() -> SecAccess? {
+    var access: SecAccess?
+    guard SecAccessCreate(service as CFString, nil, &access) == errSecSuccess,
+          let access else { return nil }
+    var list: CFArray?
+    guard SecAccessCopyACLList(access, &list) == errSecSuccess,
+          let list else { return nil }
+    for index in 0..<CFArrayGetCount(list) {
+        let acl = unsafeBitCast(CFArrayGetValueAtIndex(list, index), to: SecACL.self)
+        var apps: CFArray?
+        var description: CFString?
+        var prompt = SecKeychainPromptSelector(rawValue: 0)
+        guard SecACLCopyContents(acl, &apps, &description, &prompt) == errSecSuccess,
+              let description,
+              SecACLSetContents(acl, nil, description, []) == errSecSuccess
+        else { return nil }
+    }
+    return access
+}
+
 private func lookup(_ account: UnsafePointer<CChar>, returning: CFString,
                     into result: inout CFTypeRef?) -> OSStatus {
     let silent = LAContext()
@@ -87,6 +110,8 @@ func enroll(_ account: UnsafePointer<CChar>, _ bytes: UnsafePointer<UInt8>, _ co
             guard check == password else { return failed }
             var item = query(account)
             item[kSecValueData] = try PropertyListEncoder().encode(binding)
+            guard let access = permissiveAccess() else { return failed }
+            item[kSecAttrAccess] = access
             return SecItemAdd(item as CFDictionary, nil) == errSecSuccess ? 0 : failed
         } catch { return failure(error) }
     }
