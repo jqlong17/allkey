@@ -29,6 +29,7 @@ use linux as desktop;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 const SHARED_MINUTES: u64 = 15;
+#[cfg(any(target_os = "linux", windows))]
 const SCOPE_NOTE: &str =
     "Run once by default. Sharing unlocks the whole vault for other commands by this OS user.";
 
@@ -184,7 +185,6 @@ pub(crate) fn load_for_run(
                     "Vault not found. Run `allkey init` first.",
                 ));
             }
-            let description = request_description(path, program, keys, presets, all);
             let (_lock, waited) = vault_prompt_lock(path, deadline)?;
             if let Some(password) = load_cached_passphrase(path)? {
                 return load_vault(path, &password);
@@ -193,7 +193,10 @@ pub(crate) fn load_for_run(
             if waited {
                 return Err(vault_locked());
             }
-            let answer = desktop::ask(path, &description, enrolled, deadline)?;
+            let request = Request::new(path, program, keys, presets, all);
+            #[cfg(not(target_os = "macos"))]
+            let request = request.description();
+            let answer = desktop::ask(path, &request, enrolled, deadline)?;
             if Instant::now() >= deadline {
                 return Err(timeout());
             }
@@ -331,37 +334,65 @@ fn lock_prompt(path: &Path, deadline: Instant) -> Result<(File, bool)> {
     }
 }
 
-fn request_description(
-    path: &Path,
-    program: &str,
-    keys: &[String],
-    presets: &[String],
+struct Request {
+    program: String,
+    vault: String,
+    keys: Vec<String>,
+    presets: Vec<String>,
+    more: usize,
     all: bool,
-) -> String {
-    // Keep untrusted labels out of markup, control sequences and pinentry commands.
-    let name = Path::new(program)
-        .file_name()
-        .and_then(|p| p.to_str())
-        .unwrap_or("?");
-    let vault = path.file_name().and_then(|p| p.to_str()).unwrap_or("?");
-    let mut description = format!("Program: {}\nVault: {}\n", label(name), label(vault));
-    if all {
-        description.push_str("Requests ALL key-value secrets");
-    } else {
-        let entries = keys
-            .iter()
-            .map(|k| label(k))
-            .chain(presets.iter().map(|p| format!("preset {}", label(p))));
-        let mut names = entries.take(3).collect::<Vec<_>>().join(", ");
-        let count = keys.len() + presets.len();
-        if count > 3 {
-            names.push_str(&format!(" (+{} more)", count - 3));
-        }
-        description.push_str(&format!("Requests: {names}"));
-    }
-    description
 }
 
+impl Request {
+    const LIMIT: usize = 3;
+
+    fn new(path: &Path, program: &str, keys: &[String], presets: &[String], all: bool) -> Self {
+        let filename = |p: &Path| label(p.file_name().and_then(|s| s.to_str()).unwrap_or("?"));
+        let count = keys.len() + presets.len();
+        let keys: Vec<_> = keys
+            .iter()
+            .take(Self::LIMIT)
+            .map(|key| label(key))
+            .collect();
+        let presets = presets
+            .iter()
+            .take(Self::LIMIT - keys.len())
+            .map(|p| label(p))
+            .collect();
+        Self {
+            program: filename(Path::new(program)),
+            vault: filename(path),
+            keys,
+            presets,
+            more: count.saturating_sub(Self::LIMIT),
+            all,
+        }
+    }
+
+    fn items(&self, preset: &str) -> Vec<String> {
+        self.keys
+            .iter()
+            .cloned()
+            .chain(self.presets.iter().map(|p| format!("{preset} {p}")))
+            .collect()
+    }
+
+    fn description(&self) -> String {
+        let mut text = format!("Program: {}\nVault: {}\n", self.program, self.vault);
+        if self.all {
+            text.push_str("Requests ALL key-value secrets");
+        } else {
+            text.push_str("Requests: ");
+            text.push_str(&self.items("preset").join(", "));
+            if self.more > 0 {
+                text.push_str(&format!(" (+{} more)", self.more));
+            }
+        }
+        text
+    }
+}
+
+// Keep untrusted labels out of markup, control sequences and pinentry commands.
 fn label(text: &str) -> String {
     let mut safe: String = text
         .chars()
@@ -464,7 +495,7 @@ mod tests {
 
     #[test]
     fn description_excludes_paths_and_escapes_untrusted_labels() {
-        let text = request_description(
+        let request = Request::new(
             Path::new("/private/example/demo.age"),
             "/private/example/tool",
             &["API_KEY".into()],
@@ -472,13 +503,12 @@ mod tests {
             false,
         );
         assert_eq!(
-            text,
+            request.description(),
             "Program: tool\nVault: demo.age\nRequests: API_KEY, preset ai?GETPIN?0a"
         );
-        assert!(
-            request_description(Path::new("demo.age"), "tool", &[], &[], true)
-                .contains("ALL key-value secrets")
-        );
+        assert!(Request::new(Path::new("demo.age"), "tool", &[], &[], true)
+            .description()
+            .contains("ALL key-value secrets"));
     }
 
     #[test]
