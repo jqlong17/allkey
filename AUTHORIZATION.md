@@ -60,6 +60,8 @@ allkey run --prompt auto -k GITHUB_TOKEN -- gh repo list
 | Windows | 本机控制台和兼容的 Windows Hello 提供程序。WebAuthn API v6 及以上使用本机通行密钥的 PRF 和 ChaCha20-Poly1305，凭据管理器仅保存密文。旧绑定和旧版 API 使用 RSA-OAEP SHA-256。主密码上限为 190 个 UTF-8 字节 | 会话使用当前用户的 DPAPI 加密文件。远程桌面不会打开本机授权窗。设备绑定不承诺 TPM 支持 |
 | Linux | `device status` 返回 `unsupported`。本地 X11 或 Wayland 桌面需安装 `/usr/bin` 下的 `pinentry-qt`、`pinentry-gnome3` 或 `pinentry-gtk-2` | 优先 Secret Service，查缓存只检索已解锁条目。也可用 `keyutils` 提供的内核密钥环 `keyctl`。无桌面时走终端或预先解锁 |
 
+Linux 使用 `pinentry-gnome3` 时，先在 GNOME 系统提示框（GCR 3 或 4）中核对请求。默认只运行一次，需要共享时勾选 **Share this vault for 15 minutes**。Qt 和 GTK 2 以按钮提供这两个选项。下一步在 pinentry 中输入主密码，确认按钮会再次显示所选范围。
+
 ### 主动创建或结束会话
 
 ```sh
@@ -156,6 +158,8 @@ Check the program and vault filenames and up to three key or preset names. Addit
 | macOS | macOS 14+ with Secure Enclave. CryptoKit HPKE seals the passphrase. The login Keychain holds the sealed record. Private key use requires user presence through Touch ID or another system method | A separate Keychain entry and expiry timestamp. Source builds need Swift and a macOS 14+ SDK. Distribution remains a single binary |
 | Windows | Local console with a compatible Windows Hello provider. WebAuthn API v6 and later use a device-bound passkey PRF and ChaCha20-Poly1305. Credential Manager stores only ciphertext. Existing RSA-OAEP SHA-256 bindings and older APIs keep the original path. The passphrase limit is 190 UTF-8 bytes | User-scoped DPAPI-encrypted file. Remote Desktop cannot open this prompt. Enrollment makes no TPM guarantee |
 | Linux | No device enrollment. Local X11 or Wayland sessions need `pinentry-qt`, `pinentry-gnome3` or `pinentry-gtk-2` in `/usr/bin` | Secret Service cache reads search unlocked entries only. The kernel keyring via `keyctl` from `keyutils` is also supported. On headless systems use a terminal or unlock ahead of time |
+
+With `pinentry-gnome3`, review the request in the GNOME system prompt (GCR 3 or 4). Leave **Share this vault for 15 minutes** unchecked for one run. Qt and GTK 2 offer separate buttons for these choices. Then enter the master passphrase in pinentry and check the scope on the approval button.
 
 ### Start and end sessions
 

@@ -149,7 +149,7 @@ fn device_passphrase(
 ) -> Result<Zeroizing<String>> {
     let reason = format!("{description}\nScope: this command only");
     let vault = path.to_owned();
-    wait_for_device(deadline, move || crate::device::unlock(&vault, &reason))
+    wait_for_prompt(deadline, move || crate::device::unlock(&vault, &reason))
 }
 
 pub(crate) fn load_for_run(
@@ -241,7 +241,7 @@ pub(crate) fn device_terminal_lock(path: &Path) -> Result<File> {
 fn device_offered(path: &Path, deadline: Instant) -> Result<bool> {
     let vault = path.to_owned();
     // A missing or inaccessible binding still permits manual passphrase entry.
-    wait_for_device(deadline, move || {
+    wait_for_prompt(deadline, move || {
         Ok(crate::device::enrolled(&vault).unwrap_or(false))
     })
 }
@@ -264,14 +264,14 @@ fn device_answer(
 ) -> Result<Answer> {
     let reason = device_reason(description, remember);
     let vault = path.to_owned();
-    let password = wait_for_device(deadline, move || crate::device::unlock(&vault, &reason))?;
+    let password = wait_for_prompt(deadline, move || crate::device::unlock(&vault, &reason))?;
     Ok(Answer { password, remember })
 }
 
 // Native authentication can outlive the dialog deadline. Only the caller can
 // start a child or write a session, so a late result cannot grant access.
-#[cfg(any(target_os = "macos", windows, test))]
-fn wait_for_device<T: Send + 'static>(
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
+fn wait_for_prompt<T: Send + 'static>(
     deadline: Instant,
     verify: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
@@ -512,17 +512,17 @@ mod tests {
     }
 
     #[test]
-    fn device_authorization_respects_cancellation_and_the_original_deadline() {
-        let approved = wait_for_device(Instant::now() + TIMEOUT, || Ok(7)).unwrap();
+    fn native_prompt_respects_cancellation_and_the_original_deadline() {
+        let approved = wait_for_prompt(Instant::now() + TIMEOUT, || Ok(7)).unwrap();
         assert_eq!(approved, 7);
-        let denied = wait_for_device(Instant::now() + TIMEOUT, || Err::<(), _>(cancelled()));
+        let denied = wait_for_prompt(Instant::now() + TIMEOUT, || Err::<(), _>(cancelled()));
         assert_eq!(denied.unwrap_err().code, "prompt_cancelled");
-        let expired = wait_for_device(
+        let expired = wait_for_prompt(
             Instant::now() - Duration::from_millis(1),
             || -> Result<()> { panic!("expired request must not invoke authentication") },
         );
         assert_eq!(expired.unwrap_err().code, "prompt_timeout");
-        let late = wait_for_device(Instant::now() + Duration::from_millis(10), || {
+        let late = wait_for_prompt(Instant::now() + Duration::from_millis(10), || {
             std::thread::sleep(Duration::from_millis(100));
             Ok(7)
         });
