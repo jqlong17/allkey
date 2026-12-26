@@ -64,10 +64,10 @@ Linux 按 `pinentry-qt`、`pinentry-gnome3`、`pinentry-gtk-2` 的顺序选择�
 
 ### 在 Linux 桌面验证授权范围
 
-在本机图形终端使用已锁定的测试保险库，只放一个虚构的 `DEMO_KEY`，确保未设置 `ALLKEY_PASSPHRASE`。以下命令只输出固定文本或错误信息。
+在本机图形终端使用已锁定的测试保险库，只放一个虚构的 `DEMO_KEY`，确保终端环境未设置 `DEMO_KEY` 或 `ALLKEY_PASSPHRASE`。子进程只有收到非空测试值才会打印 `OK`，不会显示该值。
 
-1. 执行 `allkey run --prompt gui -k DEMO_KEY -- echo OK`，选择只运行一次并输入主密码。应看到 `OK`。
-2. 执行 `allkey run --non-interactive -k DEMO_KEY -- echo OK`。应返回 `vault_locked`，不弹窗。
+1. 执行 `allkey run --prompt gui -k DEMO_KEY -- sh -c 'test -n "$DEMO_KEY" && echo OK'`，选择只运行一次并输入主密码。应看到 `OK`。
+2. 执行 `allkey run --non-interactive -k DEMO_KEY -- sh -c 'test -n "$DEMO_KEY" && echo OK'`。应返回 `vault_locked`，不弹窗。
 3. 重复第 1 步，改选共享 15 分钟。再次执行第 2 步应看到 `OK`。执行 `allkey lock` 后，第 2 步应再次返回 `vault_locked`。
 
 ### 主动创建或结束会话
@@ -171,10 +171,10 @@ Linux checks for `pinentry-qt`, `pinentry-gnome3` and `pinentry-gtk-2` in that o
 
 ### Check authorization scope on a Linux desktop
 
-Use a local graphical terminal and a locked test vault containing only a dummy `DEMO_KEY`. Leave `ALLKEY_PASSPHRASE` unset. The commands print a fixed message or an error.
+Use a local graphical terminal and a locked test vault containing only a dummy `DEMO_KEY`. Leave both `DEMO_KEY` and `ALLKEY_PASSPHRASE` unset in the shell. The child prints `OK` only if it receives a nonempty test value and keeps that value hidden.
 
-1. Run `allkey run --prompt gui -k DEMO_KEY -- echo OK`. Choose **Run once** and enter the passphrase. Expect `OK`.
-2. Run `allkey run --non-interactive -k DEMO_KEY -- echo OK`. Expect `vault_locked` with no dialog.
+1. Run `allkey run --prompt gui -k DEMO_KEY -- sh -c 'test -n "$DEMO_KEY" && echo OK'`. Choose **Run once** and enter the passphrase. Expect `OK`.
+2. Run `allkey run --non-interactive -k DEMO_KEY -- sh -c 'test -n "$DEMO_KEY" && echo OK'`. Expect `vault_locked` with no dialog.
 3. Repeat step 1 and choose 15-minute sharing. Step 2 should now print `OK`. Run `allkey lock` and repeat step 2 to confirm it returns `vault_locked` again.
 
 ### Start and end sessions
