@@ -60,7 +60,15 @@ allkey run --prompt auto -k GITHUB_TOKEN -- gh repo list
 | Windows | 本机控制台和兼容的 Windows Hello 提供程序。WebAuthn API v6 及以上使用本机通行密钥的 PRF 和 ChaCha20-Poly1305，凭据管理器仅保存密文。旧绑定和旧版 API 使用 RSA-OAEP SHA-256。主密码上限为 190 个 UTF-8 字节 | 会话使用当前用户的 DPAPI 加密文件。远程桌面不会打开本机授权窗。设备绑定不承诺 TPM 支持 |
 | Linux | `device status` 返回 `unsupported`。本地 X11 或 Wayland 桌面需安装 `/usr/bin` 下的 `pinentry-qt`、`pinentry-gnome3` 或 `pinentry-gtk-2` | 优先 Secret Service，查缓存只检索已解锁条目。也可用 `keyutils` 提供的内核密钥环 `keyctl`。无桌面时走终端或预先解锁 |
 
-Linux 使用 `pinentry-gnome3` 时，先在 GNOME 系统提示框（GCR 3 或 4）中核对请求。默认只运行一次，需要共享时勾选 **Share this vault for 15 minutes**。Qt 和 GTK 2 以按钮提供这两个选项。下一步在 pinentry 中输入主密码，确认按钮会再次显示所选范围。
+Linux 按 `pinentry-qt`、`pinentry-gnome3`、`pinentry-gtk-2` 的顺序选择第一个已安装的前端。GNOME 在系统提示框（GCR 3 或 4）中提供默认未勾选的 **Share this vault for 15 minutes**，Qt 和 GTK 2 提供单独的按钮。在 pinentry 中输入保险库主密码时，再核对一次确认按钮上的授权范围。系统指纹服务 `fprintd` 验证成功也不能替代这一步。
+
+### 在 Linux 桌面验证授权范围
+
+在本机图形终端使用已锁定的测试保险库，只放一个虚构的 `DEMO_KEY`，确保未设置 `ALLKEY_PASSPHRASE`。以下命令只输出固定文本或错误信息。
+
+1. 执行 `allkey run --prompt gui -k DEMO_KEY -- echo OK`，选择只运行一次并输入主密码。应看到 `OK`。
+2. 执行 `allkey run --non-interactive -k DEMO_KEY -- echo OK`。应返回 `vault_locked`，不弹窗。
+3. 重复第 1 步，改选共享 15 分钟。再次执行第 2 步应看到 `OK`。执行 `allkey lock` 后，第 2 步应再次返回 `vault_locked`。
 
 ### 主动创建或结束会话
 
@@ -159,7 +167,15 @@ Check the program and vault filenames and up to three key or preset names. Addit
 | Windows | Local console with a compatible Windows Hello provider. WebAuthn API v6 and later use a device-bound passkey PRF and ChaCha20-Poly1305. Credential Manager stores only ciphertext. Existing RSA-OAEP SHA-256 bindings and older APIs keep the original path. The passphrase limit is 190 UTF-8 bytes | User-scoped DPAPI-encrypted file. Remote Desktop cannot open this prompt. Enrollment makes no TPM guarantee |
 | Linux | No device enrollment. Local X11 or Wayland sessions need `pinentry-qt`, `pinentry-gnome3` or `pinentry-gtk-2` in `/usr/bin` | Secret Service cache reads search unlocked entries only. The kernel keyring via `keyctl` from `keyutils` is also supported. On headless systems use a terminal or unlock ahead of time |
 
-With `pinentry-gnome3`, review the request in the GNOME system prompt (GCR 3 or 4). Leave **Share this vault for 15 minutes** unchecked for one run. Qt and GTK 2 offer separate buttons for these choices. Then enter the master passphrase in pinentry and check the scope on the approval button.
+Linux checks for `pinentry-qt`, `pinentry-gnome3` and `pinentry-gtk-2` in that order and uses the first one it finds. The GNOME system prompt (GCR 3 or 4) leaves **Share this vault for 15 minutes** unchecked by default. Qt and GTK 2 offer separate buttons. Enter the vault master passphrase in pinentry and check the scope on the approval button. A successful system fingerprint check with `fprintd` cannot unlock an allkey vault on Linux.
+
+### Check authorization scope on a Linux desktop
+
+Use a local graphical terminal and a locked test vault containing only a dummy `DEMO_KEY`. Leave `ALLKEY_PASSPHRASE` unset. The commands print a fixed message or an error.
+
+1. Run `allkey run --prompt gui -k DEMO_KEY -- echo OK`. Choose **Run once** and enter the passphrase. Expect `OK`.
+2. Run `allkey run --non-interactive -k DEMO_KEY -- echo OK`. Expect `vault_locked` with no dialog.
+3. Repeat step 1 and choose 15-minute sharing. Step 2 should now print `OK`. Run `allkey lock` and repeat step 2 to confirm it returns `vault_locked` again.
 
 ### Start and end sessions
 
