@@ -6,6 +6,7 @@ use crate::cloud::{
     cloud_off, cloud_pull, cloud_push, cloud_status, maybe_auto_sync, setup_dir, setup_github,
     setup_icloud, setup_webdav, AutoSyncOutcome, CloudActionReport,
 };
+use crate::device;
 use crate::error::{AppError, Result};
 use crate::import::import_target;
 use crate::mcp::run_mcp_stdio;
@@ -18,9 +19,7 @@ use crate::notes_blind::{
     commit_note_session, list_notes, mask_note_and_create_session, parse_mapping_json,
     NoteMaskSource,
 };
-use crate::paths::{
-    expand_tilde_path, load_config, resolve_vault_path, save_config, AllkeyConfig,
-};
+use crate::paths::{expand_tilde_path, resolve_vault_path};
 use crate::presets::{find_preset, infer_preset_for_key, PRESETS};
 use crate::prompt::{load_for_run, PromptMode};
 use crate::run::run_with_redaction;
@@ -58,6 +57,16 @@ pub struct Cli {
     pub command: Commands,
 }
 
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum DeviceAction {
+    /// Bind this vault to the local device after fresh master passphrase and system verification
+    Enroll,
+    /// Check for a local binding without requesting authentication
+    Status,
+    /// Delete the local binding without changing the current unlock session
+    Revoke,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     /// Initialize a new age-encrypted vault with a master passphrase (auto-unlocks by default)
@@ -80,6 +89,9 @@ pub enum Commands {
     },
     /// Unlock vault into OS-native / kernel-memory credential cache (Keychain / DPAPI / secret-tool / keyctl)
     Unlock {
+        /// Authenticate with an enrolled local device instead of entering the master passphrase
+        #[arg(long, conflicts_with = "allow_file_cache")]
+        device: bool,
         /// Session expiration TTL in seconds (default: 28800 = 8h)
         #[arg(long, default_value_t = DEFAULT_TTL_SECS)]
         ttl: u64,
@@ -90,7 +102,15 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Clear cached master passphrase from OS-native session storage
+    /// Manage per-vault device unlock on macOS or Windows
+    Device {
+        #[arg(value_enum)]
+        action: DeviceAction,
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Clear the unlock session, keeping any device enrollment
     Lock {
         /// Output structured JSON
         #[arg(long)]
@@ -228,10 +248,10 @@ pub enum Commands {
     },
     /// AI-blind execution: inject decrypted secrets into child env & redact stdout/stderr in real time
     Run {
-        /// Locked vault prompt (default: tty). Auto uses a local desktop when stdin or stderr is piped
+        /// Locked vault prompt (default: tty). Auto prefers a local enrolled device, then a TTY or desktop
         #[arg(long, value_enum)]
         prompt: Option<PromptMode>,
-        /// Never prompt for the master passphrase, even when stdin and stderr are terminals
+        /// Skip interactive authorization, even with a terminal or an enrolled device
         #[arg(long)]
         non_interactive: bool,
         /// Specific secret key name(s) to inject (repeatable)
@@ -470,15 +490,6 @@ pub fn execute(cli: Cli) -> Result<i32> {
             let mut vault = VaultData::new();
             save_vault(&vault_path, &mut vault, &passphrase)?;
 
-            // If user explicitly passed --vault on init and ALLKEY_VAULT is not overriding, save in config.json
-            if let Some(custom) = cli.vault.as_ref() {
-                if std::env::var("ALLKEY_VAULT").is_err() {
-                    let mut cfg: AllkeyConfig = load_config();
-                    cfg.vault_path = Some(custom.display().to_string());
-                    let _ = save_config(&cfg);
-                }
-            }
-
             let mut unlocked = false;
             let mut unlock_backend: Option<String> = None;
             let mut unlock_expires: Option<String> = None;
@@ -544,7 +555,36 @@ pub fn execute(cli: Cli) -> Result<i32> {
             Ok(0)
         }
 
+        Commands::Device {
+            action,
+            json: as_json,
+        } => {
+            let status = match action {
+                DeviceAction::Status if device::BACKEND.is_none() => "unsupported",
+                DeviceAction::Status if device::enrolled(&vault_path)? => "enrolled",
+                DeviceAction::Status => "not_enrolled",
+                DeviceAction::Enroll => {
+                    let _guard = crate::prompt::device_terminal_lock(&vault_path)?;
+                    device::enroll(&vault_path)?;
+                    "enrolled"
+                }
+                DeviceAction::Revoke => {
+                    let _guard = crate::prompt::device_terminal_lock(&vault_path)?;
+                    device::revoke(&vault_path)?;
+                    "revoked"
+                }
+            };
+            if as_json {
+                println!("{}", json!({ "status": status, "backend": device::BACKEND }));
+            } else {
+                let backend = device::BACKEND.unwrap_or("none");
+                println!("Device unlock ({backend}): {status}");
+            }
+            Ok(0)
+        }
+
         Commands::Unlock {
+            device,
             ttl,
             allow_file_cache,
             json: as_json,
@@ -555,7 +595,13 @@ pub fn execute(cli: Cli) -> Result<i32> {
                     vault_path.display()
                 )));
             }
-            let passphrase = if let Ok(env_pw) = std::env::var("ALLKEY_PASSPHRASE") {
+            let _guard = device
+                .then(|| crate::prompt::device_terminal_lock(&vault_path))
+                .transpose()?;
+            let passphrase = if device {
+                let reason = format!("Unlock allkey for {} seconds", ttl.max(1));
+                device::unlock(&vault_path, &reason)?
+            } else if let Ok(env_pw) = std::env::var("ALLKEY_PASSPHRASE") {
                 if !env_pw.is_empty() {
                     Zeroizing::new(env_pw)
                 } else {
@@ -961,7 +1007,7 @@ pub fn execute(cli: Cli) -> Result<i32> {
             let program = command.first().ok_or_else(|| AppError::invalid_input("Missing command"))?;
             let mode = PromptMode::resolve(non_interactive, prompt)?;
             let vault = load_for_run(&vault_path, mode, program, &keys, &presets, all)?;
-            run_with_redaction(&vault, &keys, &presets, all, &command)
+            run_with_redaction(vault, &keys, &presets, all, &command)
         }
 
         Commands::Apply {

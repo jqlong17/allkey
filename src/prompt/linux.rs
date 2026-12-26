@@ -4,8 +4,15 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 
-// Both the logind probe and pinentry must finish within the same authorization deadline.
-fn exchange(command: &mut Command, request: &str, deadline: Instant) -> Result<Zeroizing<Vec<u8>>> {
+#[cfg(target_os = "linux")]
+#[path = "gnome.rs"]
+mod gnome;
+
+pub(crate) fn exchange(
+    command: &mut Command,
+    request: &str,
+    deadline: Instant,
+) -> Result<Zeroizing<Vec<u8>>> {
     const LIMIT: usize = 32 * 1024;
     if Instant::now() >= deadline {
         return Err(timeout());
@@ -175,33 +182,38 @@ fn response(output: &[u8], confirm: bool) -> Result<Answer> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn ask(description: &str, deadline: Instant) -> Result<Answer> {
+pub(super) fn ask(_: &Path, description: &str, _: bool, deadline: Instant) -> Result<Answer> {
     check_desktop(deadline)?;
-    let program = [
-        "/usr/bin/pinentry-qt",
-        "/usr/bin/pinentry-gnome3",
-        "/usr/bin/pinentry-gtk-2",
-    ]
-    .into_iter()
-    .find(|path| Path::new(path).is_file())
-    .ok_or_else(|| {
-        AppError::new(
-            "vault_locked",
-            "Install graphical pinentry or run `allkey unlock` in a terminal.",
-        )
-    })?;
-    let description = description.replace('%', "%25").replace('\n', "%0A");
-    let header = format!("SETTITLE Unlock allkey\nSETDESC {description}\nSETCANCEL Cancel\n");
-    let scope = format!("{header}SETOK Run once\nSETNOTOK Unlock for 8 hours\nCONFIRM\nBYE\n");
-    let remember = response(
-        &exchange(&mut Command::new(program), &scope, deadline)?,
-        true,
-    )?
-    .remember;
-    let action = if remember {
-        "Unlock for 8 hours and run"
+    const GNOME: &str = "/usr/bin/pinentry-gnome3";
+    let program = ["/usr/bin/pinentry-qt", GNOME, "/usr/bin/pinentry-gtk-2"]
+        .into_iter()
+        .find(|path| Path::new(path).is_file())
+        .ok_or_else(|| {
+            AppError::new(
+                "vault_locked",
+                "Install graphical pinentry or run `allkey unlock` in a terminal.",
+            )
+        })?;
+    let escaped = description.replace('%', "%25").replace('\n', "%0A");
+    let header =
+        format!("SETTITLE Unlock allkey\nSETDESC {escaped}%0A%0A{SCOPE_NOTE}\nSETCANCEL Cancel\n");
+    let remember = if program == GNOME {
+        // pinentry-gnome3 ignores SETNOTOK. Use its system prompter only for scope.
+        gnome::choose_scope(description, deadline)?
     } else {
-        "Run once"
+        let scope = format!(
+            "{header}SETOK Run once\nSETNOTOK Share for {SHARED_MINUTES} minutes\nCONFIRM\nBYE\n"
+        );
+        response(
+            &exchange(&mut Command::new(program), &scope, deadline)?,
+            true,
+        )?
+        .remember
+    };
+    let action = if remember {
+        format!("Share for {SHARED_MINUTES} minutes and run")
+    } else {
+        "Run once".into()
     };
     let request = format!("{header}SETPROMPT Master passphrase:\nSETOK {action}\nGETPIN\nBYE\n");
     let mut answer = response(

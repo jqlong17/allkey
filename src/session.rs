@@ -5,8 +5,10 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
+#[cfg(unix)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -67,14 +69,14 @@ pub fn prompt_new_passphrase() -> Result<Zeroizing<String>> {
 /// Resolve passphrase using precedence:
 /// 1. `ALLKEY_PASSPHRASE` environment variable
 /// 2. OS-native / kernel-memory unlocked session cache
-/// 3. Interactive hidden prompt (if `allow_prompt` is true)
+/// 3. Local device verification or hidden prompt (if `allow_prompt` is true)
 pub fn resolve_passphrase(vault_path: &Path, allow_prompt: bool) -> Result<Zeroizing<String>> {
     if let Some(cached) = available_passphrase(vault_path)? {
         return Ok(cached);
     }
 
     if allow_prompt {
-        return prompt_passphrase("Master passphrase: ");
+        return crate::prompt::resolve_interactive_passphrase(vault_path);
     }
 
     Err(vault_locked())
@@ -579,23 +581,24 @@ fn store_linux_secret_tool(account: &str, passphrase: &str) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 fn load_linux_secret_tool(account: &str) -> Result<Option<Zeroizing<String>>> {
-    let out = Command::new("secret-tool")
-        .args(["lookup", "service", "allkey-vault", "account", account])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|e| AppError::io("secret-tool not available", e))?;
-    if !out.status.success() {
-        return Ok(None);
-    }
-    let mut s = String::from_utf8(out.stdout)
-        .map_err(|_| AppError::auth("Invalid UTF-8 returned from secret-tool"))?;
-    let trimmed = s.trim_end_matches(&['\r', '\n'][..]).to_string();
-    s.zeroize();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(Zeroizing::new(trimmed)))
+    // Unlike lookup, search without --unlock never requests a collection unlock.
+    let output = crate::prompt::linux::exchange(
+        Command::new("secret-tool")
+            .env("LC_ALL", "C")
+            .args(["search", "service", "allkey-vault", "account", account]),
+        "",
+        std::time::Instant::now() + std::time::Duration::from_secs(3),
+    )?;
+    Ok(secret_tool_password(&output).map(|p| Zeroizing::new(p.to_owned())))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn secret_tool_password(output: &[u8]) -> Option<&str> {
+    let (_, record) = std::str::from_utf8(output).ok()?.split_once('\n')?;
+    let value = record.strip_prefix("label = allkey vault session\nsecret = ")?;
+    // The secret is verbatim and can itself contain line breaks and field names.
+    let (password, _) = value.rsplit_once("\ncreated = ")?;
+    (!password.is_empty()).then_some(password)
 }
 
 #[cfg(target_os = "linux")]
@@ -748,34 +751,10 @@ fn store_windows_dpapi(vault_path: &Path, passphrase: &str, expires_str: &str) -
     ensure_dir_secure(&dir)?;
     let path = session_file_path(vault_path)?;
 
-    // Pass secret via stdin to PowerShell DPAPI (CurrentUser scope).
-    let script = "[Console]::InputEncoding = [Text.UTF8Encoding]::new($false); \
-        $pw = [Console]::In.ReadToEnd(); \
-        $sec = ConvertTo-SecureString -String $pw -AsPlainText -Force; \
-        ConvertFrom-SecureString -SecureString $sec";
-    let mut child = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| AppError::io("Failed invoking PowerShell DPAPI", e))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(passphrase.as_bytes())
-            .map_err(|e| AppError::io("Failed writing to PowerShell stdin", e))?;
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| AppError::io("Failed waiting on PowerShell", e))?;
-    if !out.status.success() {
-        return Err(AppError::command("PowerShell DPAPI encryption failed"));
-    }
-    let blob = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if blob.is_empty() {
-        return Err(AppError::command("Empty DPAPI output"));
-    }
+    // Preserve the Windows PowerShell SecureString format: DPAPI over UTF-16LE.
+    let mut plain = Zeroizing::new(Vec::with_capacity(passphrase.len() * 2));
+    plain.extend(passphrase.encode_utf16().flat_map(u16::to_le_bytes));
+    let blob = hex::encode(dpapi(&mut plain, true)?.as_slice());
     let env = SessionEnvelope {
         payload: format!("dpapi:{blob}"),
         expires_at: expires_str.to_string(),
@@ -805,44 +784,85 @@ fn load_windows_dpapi(vault_path: &Path) -> Result<Option<Zeroizing<String>>> {
     let Some(blob) = env.payload.strip_prefix("dpapi:") else {
         return Ok(None);
     };
-    let script = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); \
-        $blob = [Console]::In.ReadToEnd().Trim(); \
-        $sec = ConvertTo-SecureString -String $blob; \
-        $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec); \
-        try { [Console]::Out.Write([Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)) } \
-        finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }";
-    let mut child = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| AppError::io("Failed invoking PowerShell DPAPI", e))?;
+    let mut bytes = hex::decode(blob).map_err(|_| AppError::auth("Invalid DPAPI session"))?;
+    let plain = dpapi(&mut bytes, false)?;
+    if plain.is_empty() || plain.len() % 2 != 0 {
+        return Ok(None);
+    }
+    let units = plain.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let mut password = Zeroizing::new(String::with_capacity(plain.len() * 2));
+    for ch in char::decode_utf16(units) {
+        password.push(ch.map_err(|_| AppError::auth("Invalid UTF-16 from DPAPI"))?);
+    }
+    Ok(Some(password))
+}
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(blob.as_bytes())
-            .map_err(|e| AppError::io("Failed piping DPAPI blob", e))?;
+// Call current-user DPAPI directly; inherited PowerShell module paths can prevent
+// Windows PowerShell from loading Microsoft.PowerShell.Security.
+#[cfg(windows)]
+fn dpapi(bytes: &mut [u8], protect: bool) -> Result<Zeroizing<Vec<u8>>> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
+
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: bytes
+            .len()
+            .try_into()
+            .map_err(|_| AppError::auth("Invalid DPAPI input"))?,
+        pbData: bytes.as_mut_ptr(),
+    };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        let ok = if protect {
+            CryptProtectData(
+                &input,
+                null(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        } else {
+            CryptUnprotectData(
+                &input,
+                null_mut(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if ok == 0 || output.pbData.is_null() {
+            return Err(AppError::io(
+                "Windows DPAPI failed",
+                std::io::Error::last_os_error(),
+            ));
+        }
+        let buffer = std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
+        let result = Zeroizing::new(buffer.to_vec());
+        buffer.zeroize();
+        LocalFree(output.pbData.cast());
+        Ok(result)
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| AppError::io("Failed waiting on PowerShell DPAPI", e))?;
-    if !out.status.success() {
-        return Ok(None);
-    }
-    let mut s = String::from_utf8(out.stdout)
-        .map_err(|_| AppError::auth("Invalid UTF-8 from DPAPI"))?;
-    let res = Zeroizing::new(s.clone());
-    s.zeroize();
-    if res.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(res))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secret_tool_search_only_accepts_complete_unlocked_records() {
+        let header = "[/1]\nlabel = allkey vault session\n";
+        let dates = "created = 2026-01-01 00:00:00\nmodified = \n";
+        let pass = " 口令\ncreated = example\n ";
+        let output = format!("{header}secret = {pass}\n{dates}");
+        assert_eq!(secret_tool_password(output.as_bytes()), Some(pass));
+        assert_eq!(secret_tool_password(format!("{header}{dates}").as_bytes()), None);
+        assert_eq!(secret_tool_password(format!("{header}secret = a").as_bytes()), None);
+        assert_eq!(secret_tool_password(b"unstructured"), None);
+    }
 
     #[test]
     fn test_macos_keychain_hex_command_and_decode() {

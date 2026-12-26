@@ -13,6 +13,7 @@ description: AI-blind secret, API key, SSH, VPN, and dev credential manager (CLI
 2. **Never print, echo, `cat`, Base64-encode, Hex-encode, or exfiltrate secret values** inside `allkey run` or any shell command.
 3. **Never write raw secrets into repository files, logs, or unencrypted `.env` files.**
 4. **Never attempt to bypass interactive terminal confirmation** when restoring local config files (`allkey apply`).
+5. **When the vault is locked (`vault_locked`), never collect the master passphrase in chat or via argv/stdin/env.** Either start the bounded local interactive unlock flow below or ask the user to run it in their own local terminal.
 
 ---
 
@@ -31,7 +32,11 @@ Whenever a task requires an API key, cloud token, or deployment credential, insp
 
 ### If the vault is locked or a key is missing
 
-- **Vault locked**: ask the user to run `allkey unlock` in their own local terminal (never ask for their master passphrase in chat).
+- **Vault locked (`vault_locked`)**: MCP tools never prompt by themselves. When a local interactive path is available, proactively initiate the device/desktop authorization instead of stopping at `vault_locked`; the OS dialog is the user's approval boundary.
+  1. **Local terminal with an enrolled device** (`allkey device status --json` reports `enrolled`): run `allkey unlock --device --ttl 900`. Complete Mac verification or Windows Hello; on success the session is shared with MCP, so retry `allkey list --json` / `allkey_list`. If not enrolled, ask the user to run `allkey unlock` (and optionally `allkey device enroll`) in their own local terminal.
+  2. **Local desktop but no usable TTY for device unlock**: open the native authorization dialog with a harmless command, e.g. `allkey run --prompt gui -k <KNOWN_ENTRY> -- true` (Windows: `cmd /c exit 0`). Use `--prompt gui` to request a desktop dialog even on a PTY without device enrollment. Ask the user to select 15-minute sharing only if they want MCP access. On Linux, GNOME offers a checkbox and Qt or GTK 2 offers a separate button before the password prompt. Without sharing, approval covers only that `run` child and MCP stays locked. If no entry name is known, ask the user for an existing entry name first. Never invent one or use `--all` merely to unlock.
+  3. **SSH, CI, headless, or no desktop prompt available**: surface `vault_locked` and ask the user to run `allkey unlock --device` (or `allkey unlock`) in their own local terminal, then retry.
+  - Start this flow at most once per request. Respect cancellation and the 60-second timeout, never loop or auto-retry. `allkey set` / `allkey set-file` authorize only that single command; they do **not** create a session for MCP.
 - **Key missing**: ask the user to store it directly in their own terminal using hidden input:
   ```bash
   allkey set <KEY_NAME> --preset <preset> --note "<short description>"
@@ -57,9 +62,11 @@ allkey run --preset ai -- python scripts/evaluate.py
 allkey run -k GITHUB_TOKEN --preset pkg -- npm publish
 ```
 
-For a user-approved desktop workflow, use `allkey run --prompt auto` to let the user unlock locally after expiry. The master passphrase stays out of chat and the child's stdin. An interactive SSH terminal uses hidden CLI input. A piped SSH call cannot open a desktop dialog. Desktop prompts default to one run, with an optional shared 8-hour unlock. Allow 60 seconds for approval. Respect cancellation and timeout without retrying automatically.
+For a user-approved local desktop workflow, `allkey run --prompt auto` prefers Mac verification or Windows Hello for an enrolled vault after expiry. Otherwise it uses hidden terminal input or a desktop passphrase dialog for piped calls; `--prompt gui` forces the native dialog even with a TTY (useful when an agent needs to open the interactive unlock window described above). SSH requires an interactive terminal. Never request the master passphrase in chat or consume piped stdin. Allow 60 seconds for approval. Respect cancellation and timeout without automatic retries.
 
-Use `--non-interactive` for unattended launchers, including those with a PTY. It overrides any prompt configuration. If the vault is locked, surface `vault_locked` and ask the user to run `allkey unlock` locally. Native MCP tools never open an allkey prompt.
+Leave device enrollment, revocation and the sharing choice to the user. Desktop approval covers one run by default. Sharing gives other calls by that OS user access to the entire vault for 15 minutes. `allkey lock` clears the session. `allkey device revoke` removes the binding.
+
+Use `--non-interactive` for unattended launchers, including those with a PTY. It overrides prompt configuration. On `vault_locked`, follow the locked-vault flow in §1: initiate the local interactive unlock once when a local desktop or terminal is available; otherwise surface `vault_locked` and ask the user to unlock locally. Expiry does not invalidate an already running child's environment. Native MCP tools never open an allkey prompt themselves; a CLI `allkey unlock` or a shared `allkey run` authorization supplies their session. See the [authorization guide](./AUTHORIZATION.md#english).
 
 > Run only trusted tools/scripts under `allkey run`. Do not run `env`, `printenv`, `echo $SECRET`, or inspection commands on injected secrets.
 

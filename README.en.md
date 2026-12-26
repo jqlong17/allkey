@@ -65,6 +65,8 @@ allkey update --check
 allkey update
 ```
 
+Building from source on macOS requires Swift and a macOS 14 or newer SDK.
+
 ### Step 2: Four Commands to Try Everything
 
 ```bash
@@ -254,34 +256,28 @@ Add this snippet to your Antigravity, Claude Code, Codex, or Cursor MCP config t
 
 Everything above gets you up and running in plain English. For security-minded developers, here are the cryptographic internals, anti-exfiltration mechanisms, MCP integration, emergency recovery, and honest threat model.
 
-### 1. Cryptographic Core & Zero-Disk Session Caching
+### 1. Cryptographic Core & OS Session Storage
 
 - **Standard Cryptography, Zero Homegrown Crypto**: Built 100% on the official Rust `age` crate (`scrypt` KDF + `ChaCha20-Poly1305` AEAD) with `zeroize` memory scrubbing. At any time, upstream `age -d ~/.allkey/vault.age` decrypts your vault into standard JSON with zero lock-in.
-- **Zero-Disk Unlock Sessions**: `allkey unlock` caches your verified passphrase in OS-native secure storage—macOS Keychain (piped via `/usr/bin/security -i -X <hex>`, immune to quotes/newlines), Windows PowerShell DPAPI, Linux `secret-tool`, or **Linux kernel-memory `keyctl`** (`keyctl padd ... @u` + `keyctl timeout`, default 8-hour TTL, zero disk writes). File-cache fallback is disabled by default (requires explicit `--allow-file-cache` with a warning).
+- **OS session storage** uses macOS Keychain, a Windows DPAPI-encrypted file, Linux Secret Service or the Linux kernel keyring (`keyctl`). The Base64 file fallback requires an explicit `--allow-file-cache`.
 - **Strict Permissions & Real-TTY Guard**: Written files enforce `0600` (`0700` for `~/.ssh`) on Unix. Any non-`--dry-run` `allkey apply` verifies a real interactive terminal (`stdin` & `stderr` TTY) and requires explicit human `y` confirmation, blocking rogue background AI subprocesses with `tty_confirmation_required` (`--yes` is only allowed in controlled CI when `ALLKEY_PASSPHRASE` is explicitly set).
 
 ### 2. Real-Time Anti-Encoding Redaction (`allkey run`) & Native `MCP`
 
-#### Unlocking after a session expires
+#### Authorization flow
 
-`run` checks existing credentials first. By default it requests a hidden master passphrase only when both stdin and stderr are terminals. For desktop IDEs, agents and stdio launchers, opt in per command or add `"prompt": "auto"` to your existing `~/.allkey/config.json`.
+`allkey run` uses existing credentials first. Once locked, it defaults to hidden input in an interactive terminal. For IDEs and agents, opt in with `--prompt auto` or add `"prompt": "auto"` to your existing `~/.allkey/config.json`.
 
 ```bash
+allkey device enroll    # Optional, once in a local terminal on a supported Mac or Windows PC
 allkey run --prompt auto -k GITHUB_TOKEN -- gh repo list
 ```
 
-| `--prompt` | Behavior when locked |
-|---|---|
-| `tty` (default) | Ask once only if stdin and stderr are terminals |
-| `auto` | Use the terminal when interactive, otherwise try a local desktop. SSH without an interactive terminal fails even with X11 forwarding |
-| `gui` | Require a local desktop. Refuse SSH and headless sessions |
-| `never` | Skip prompts for unattended jobs |
+- **Local desktop.** An enrolled vault offers Mac verification or Windows Hello first. You can switch to the master passphrase. Otherwise, use hidden terminal input or a local password dialog for piped calls. Linux desktops use graphical pinentry.
+- **Scope.** Approve one run by default. Sharing gives other calls by the same OS user access to the **whole vault for 15 minutes**. For a different duration, run `allkey unlock --ttl 3600` (seconds, 8 hours if omitted).
+- **SSH and services.** Over SSH, `auto` can only prompt in a real terminal. Use `--non-interactive` for unattended jobs. A locked vault returns `vault_locked`. Expiry leaves the environment of existing children intact.
 
-`--non-interactive` takes precedence over `--prompt`, which overrides the config. When `CI` is set, both `auto` and `gui` skip prompts. The native `allkey mcp` server stays non-interactive. The terminal confirmation rules for `apply` are unchanged.
-
-macOS and Windows use native password fields. Linux requires a local graphical session and `pinentry-qt`, `pinentry-gnome3` or `pinentry-gtk-2` in `/usr/bin`. On Linux choose the scope first, then enter your master passphrase. Only approve commands you initiated. The dialog shows the program name and a summary of requested credentials. It omits command arguments. By default, authorization covers one run. Explicitly unlocking for **8 hours** lets other calls by the same user access this vault. Only a verified passphrase can enter the OS credential cache. File fallback stays disabled.
-
-Concurrent requests for the same vault share one dialog. Waiters recheck the cache and cannot reuse a one-time approval. Allow for a 60-second desktop prompt and queue timeout in your launcher's startup budget. If no prompt is available, `run` returns `vault_locked`. Cancellation and timeout return `prompt_cancelled` and `prompt_timeout`. On failure, allkey reports the error on stderr and leaves the child command unexecuted. You can run `allkey unlock` in a separate terminal and retry.
+[Full flow, platform requirements, revocation and MCP lifetimes →](./AUTHORIZATION.md#english)
 
 #### Child process and redaction
 
@@ -342,7 +338,8 @@ Trustworthy security tools must be upfront about both their strengths and their 
 | Command | Description |
 | --- | --- |
 | `allkey init [--vault <path>] [--force] [--no-unlock] [--ttl <secs>] [--json]` | Initialize a standard `.age` vault (auto-unlocks by default) |
-| `allkey unlock [--ttl <secs>] [--allow-file-cache] [--json]` | Verify passphrase and cache in OS-native / Linux kernel `keyctl` memory keyring (8h TTL) |
+| `allkey unlock [--ttl <secs>] [--device] [--allow-file-cache] [--json]` | Start a session (default 8 hours). Device authentication and file fallback are mutually exclusive |
+| `allkey device <action> [--json]` | Manage local access with `enroll`, `status` or `revoke` |
 | `allkey lock [--json]` | Clear active unlock session and scrub legacy caches immediately |
 | `allkey recovery [--out <path>] [--json]` | Generate offline recovery code (`AK-XXXX-...`) & export `<vault>.recovery.age` |
 | `allkey scan [--json]` | Zero-leak inventory of local credential paths & permissions (never reads contents) |
@@ -365,11 +362,11 @@ Trustworthy security tools must be upfront about both their strengths and their 
 
 ---
 
-## Sister Tools: A Complete Zero-Leak Pure-Rust AI Stack
+## Sister Tools: A Complete Zero-Leak Rust AI Stack
 
 - **`allkey`** guards **credential intake & daily AI-blind usage**: consolidates every password, API key, SSH key, WireGuard `.conf`, and Apple `.p8` into one standard `age` vault so AI can work and tidy up notes without ever seeing plaintext.
 - **[`safepush`](https://github.com/jqlong17/safepush)** guards **the outbound GitHub gate globally**: one-time `safepush init --global` installs a global Git hook across all existing and new repos, catching 45+ secret formats, local paths / real IPs / personal domains & emails, accidental `.env` / `.p8` commits, and photo GPS EXIF in milliseconds—guiding you straight to `allkey set <KEY_NAME>` whenever a secret is blocked.
-- **[`bot2bot`](https://github.com/jqlong17/bot2bot)** enables **multi-machine AI CLI teaming**: combine all three for a complete, zero-leak pure-Rust AI productivity foundation.
+- **[`bot2bot`](https://github.com/jqlong17/bot2bot)** enables **multi-machine AI CLI teaming**: combine all three for a complete, zero-leak Rust AI productivity foundation.
 
 ---
 

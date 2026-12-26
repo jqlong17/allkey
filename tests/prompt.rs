@@ -116,3 +116,161 @@ fn missing_expiry_metadata_cannot_authorize_secret_service_lookup() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("vault_locked"));
     assert!(!home.path().join("queried").exists());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn non_interactive_runs_only_search_unlocked_secret_service_items() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let helper = home.path().join("secret-tool");
+    fs::write(&helper, r#"#!/bin/sh
+case "$1" in
+    store) /bin/cat >/dev/null ;;
+    search)
+        [ "$#" = 5 ] && [ "$2" = service ] && [ "$3" = allkey-vault ] && [ "$4" = account ] || exit 1
+        printf '[/1]\nlabel = allkey vault session\n'
+        if [ -z "$LOCKED" ]; then printf 'secret = synthetic-session\n'; fi
+        printf 'created = 2026-01-01 00:00:00\nmodified = \n' ;;
+    *) : > "$ALLKEY_HOME/unexpected"; exit 1 ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    let cli = || {
+        let mut cmd = allkey(home.path());
+        cmd.env_remove("ALLKEY_DISABLE_KEYRING")
+            .env("PATH", home.path());
+        cmd
+    };
+    let init = cli()
+        .env("ALLKEY_PASSPHRASE", "synthetic-session")
+        .args(["init", "--ttl", "900"])
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    for locked in ["", "1"] {
+        let out = cli()
+            .env("LOCKED", locked)
+            .args(["run", "--non-interactive", "--all", "--", "/bin/true"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), locked.is_empty());
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr).contains("vault_locked"),
+            !locked.is_empty()
+        );
+    }
+    assert!(!home.path().join("unexpected").exists());
+}
+
+#[test]
+fn device_operations_require_a_local_terminal_even_with_an_environment_passphrase() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".allkey");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("vault.age"), b"locked test vault").unwrap();
+    for args in [
+        ["device", "enroll"],
+        ["device", "revoke"],
+        ["unlock", "--device"],
+    ] {
+        let out = allkey(home.path())
+            .env("ALLKEY_PASSPHRASE", "synthetic-only")
+            .env_remove("CI")
+            .env_remove("SSH_CONNECTION")
+            .env_remove("SSH_CLIENT")
+            .env_remove("SSH_TTY")
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        let error: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(error["error"], "device_unavailable");
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("synthetic-only"));
+    }
+    assert!(!home.path().join(".cache/allkey").exists());
+    let out = allkey(home.path())
+        .args(["unlock", "--device", "--allow-file-cache"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn device_status_only_returns_binding_metadata() {
+    let home = tempfile::tempdir().unwrap();
+    let out = allkey(home.path())
+        .args(["device", "status", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let payload: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(payload.as_object().unwrap().len(), 2);
+    #[cfg(target_os = "macos")]
+    assert_eq!(payload["backend"], "macos-secure-enclave");
+    #[cfg(windows)]
+    assert_eq!(payload["backend"], "windows-hello");
+    #[cfg(any(target_os = "macos", windows))]
+    assert_eq!(payload["status"], "not_enrolled");
+    #[cfg(not(any(target_os = "macos", windows)))]
+    assert_eq!(payload["status"], "unsupported");
+    assert!(!home.path().join(".cache/allkey").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_session_uses_dpapi_without_powershell_modules() {
+    let home = tempfile::tempdir().unwrap();
+    let cmd = || {
+        let mut command = allkey(home.path());
+        command.env("PSModulePath", home.path()).env("CI", "1");
+        command
+    };
+    let pass = " synthetic session 密码 🔒 ";
+    let init = cmd()
+        .env("ALLKEY_PASSPHRASE", pass)
+        .args(["init", "--no-unlock", "--json"])
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    let unlock = cmd()
+        .env("ALLKEY_PASSPHRASE", pass)
+        .args(["unlock", "--ttl", "900", "--json"])
+        .output()
+        .unwrap();
+    assert!(unlock.status.success());
+    let response: serde_json::Value = serde_json::from_slice(&unlock.stdout).unwrap();
+    assert_eq!(response["backend"], "windows-dpapi");
+    assert!(cmd()
+        .args(["list", "--json"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(cmd()
+        .args(["lock", "--json"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let locked = cmd()
+        .args([
+            "run",
+            "--non-interactive",
+            "--all",
+            "--",
+            "cmd",
+            "/c",
+            "exit",
+        ])
+        .output()
+        .unwrap();
+    assert!(!locked.status.success());
+    assert!(String::from_utf8_lossy(&locked.stderr).contains("vault_locked"));
+}

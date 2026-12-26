@@ -65,6 +65,8 @@ allkey update --check
 allkey update
 ```
 
+macOS 从源码构建需要 Swift 编译器和 macOS 14 或更新版本的 SDK。
+
 ### 第 2 步：四行命令走完核心体验
 
 ```bash
@@ -254,34 +256,28 @@ mkdir -p ~/.codex/skills/allkey && curl -fsSL https://raw.githubusercontent.com/
 
 前面的内容帮你快速用起来；如果你是注重底层安全的开发者，下面完整列出 `allkey` 的密码学实现、AI 盲用防泄漏细节、MCP 接入方式、应急恢复方案与诚实的安全边界。
 
-### 1. 加密底座与零落盘解锁
+### 1. 加密底座与系统会话缓存
 
 - **标准密码学，零自造算法**：100% 采用官方 Rust `age` 库（`scrypt` 密钥派生 + `ChaCha20-Poly1305` 认证加密）+ `zeroize` 敏感内存清零；任意时刻都可用官方 `age -d ~/.allkey/vault.age` 脱离本工具完整还原标准明文 JSON。
-- **零磁盘会话缓存**：`allkey unlock` 校验主密码后，优先存入系统原生安全区域——macOS Keychain（经 `/usr/bin/security -i -X <hex>` 管道写入，免疫特殊字符与换行）、Windows PowerShell DPAPI、Linux `secret-tool` 或 **Linux 内核内存密钥环 `keyctl`**（`keyctl padd ... @u` + `keyctl timeout` 内核级自动过期销毁，默认 8 小时，全程不落盘）。默认彻底禁用文件落盘回退（仅显式传入 `--allow-file-cache` 时才启用并告警）。
+- **系统会话缓存**由 macOS Keychain、Windows DPAPI 加密文件、Linux Secret Service 或内核密钥环 `keyctl` 提供。默认禁用 Base64 文件回退，仅在显式指定 `--allow-file-cache` 时允许。
 - **权限锁死与防越界落盘**：Unix 上落盘的配置文件与私钥强制锁定 `0600`（`~/.ssh` 目录为 `0700`）；非 `--dry-run` 的 `allkey apply` 强制校验真实交互终端（`stdin` & `stderr` 均为 TTY）并要求真人输入 `y` 确认，拦截后台 AI 子进程越界调用（返回 `tty_confirmation_required`；仅受控 CI 显式设置 `ALLKEY_PASSPHRASE` 时允许 `--yes`）。
 
 ### 2. AI 盲用实时消音打码（`allkey run`）与原生 `MCP`
 
-#### 解锁过期后的行为
+#### 授权流程
 
-`run` 先检查已有凭据。默认仅在 stdin 和 stderr 都是终端时隐藏输入主密码。桌面上的 IDE、Agent 或 stdio 服务可以按调用启用弹窗，也可以在现有的 `~/.allkey/config.json` 中加入 `"prompt": "auto"`。
+`allkey run` 先用已有凭据。会话过期后，默认只在交互终端隐藏输入主密码。需要让 IDE 或 Agent 在本机请求授权时，使用 `--prompt auto`，或在现有的 `~/.allkey/config.json` 中加入 `"prompt": "auto"`。
 
 ```bash
+allkey device enroll    # 可选，在支持的 Mac 或 Windows 本机终端绑定一次
 allkey run --prompt auto -k GITHUB_TOKEN -- gh repo list
 ```
 
-| `--prompt` | 没有可用凭据时 |
-|---|---|
-| `tty`（默认） | 仅在 stdin 和 stderr 都连接终端时询问，密码只用于本次调用 |
-| `auto` | 交互终端使用 CLI，管道调用可在本机桌面弹窗。SSH 无交互终端时直接失败，即使开启 X11 转发 |
-| `gui` | 仅允许本机桌面弹窗。SSH 和无桌面环境直接失败 |
-| `never` | 禁止询问。适用于无人值守任务 |
+- **本机桌面**　已绑定时优先使用 Mac 系统验证或 Windows Hello，也可主动切换到主密码。未绑定时，交互终端走 CLI，管道调用走桌面密码框。Linux 桌面使用图形 pinentry。
+- **授权范围**　默认只运行一次。选择共享后，同一系统用户的其他调用可访问**整个保险库 15 分钟**。需要更长会话时可单独执行 `allkey unlock --ttl 3600`（单位为秒，省略 `--ttl` 默认 8 小时）。
+- **SSH 与后台任务**　SSH 下的 `auto` 只在真实终端询问。无人值守任务用 `--non-interactive`，锁定时返回 `vault_locked`。过期不会收回已注入子进程的环境变量。
 
-`--non-interactive` 优先于 `--prompt`，命令行优先于配置。设置了 `CI` 时，`auto` 和 `gui` 都不询问。原生 `allkey mcp` 不会弹窗，`apply` 的终端确认规则保持不变。
-
-macOS 和 Windows 使用原生密码框。Linux 需要本地图形会话及 `/usr/bin` 下的 `pinentry-qt`、`pinentry-gnome3` 或 `pinentry-gtk-2`，先选择授权范围，再输入主密码。只批准自己发起的命令。窗口展示程序名和凭据请求摘要，隐藏命令参数。默认只允许本次运行。明确选择 **解锁 8 小时** 后，同一用户的其他调用也可使用这个保险库。主密码验证成功后才会写入系统凭据缓存，不自动启用文件回退。
-
-同一保险库同时只显示一个窗口。等待的进程会复查缓存，单次授权不会放行其他请求。桌面授权和等待共用 60 秒，宿主启动超时也需预留相应时间。没有可用授权方式时返回 `vault_locked`，取消和超时分别返回 `prompt_cancelled` 和 `prompt_timeout`。错误写入 stderr，授权失败时不会启动子进程。可在独立终端运行 `allkey unlock` 后重试。
+[完整授权流程、三平台支持范围、撤销和 MCP 生命周期 →](./AUTHORIZATION.md)
 
 #### 子进程与输出脱敏
 
@@ -342,7 +338,8 @@ allkey recovery
 | 命令 | 说明 |
 | --- | --- |
 | `allkey init [--vault <path>] [--force] [--no-unlock] [--ttl <secs>] [--json]` | 初始化标准 `.age` 加密盒并默认自动解锁 |
-| `allkey unlock [--ttl <secs>] [--allow-file-cache] [--json]` | 校验主密码并写入系统原生 / Linux 内核 `keyctl` 内存密钥环（默认 8 小时过期） |
+| `allkey unlock [--ttl <secs>] [--device] [--allow-file-cache] [--json]` | 创建短期会话（默认 8 小时）。设备验证和文件缓存回退互斥 |
+| `allkey device <action> [--json]` | 用 `enroll`、`status`、`revoke` 绑定、查询或撤销设备授权 |
 | `allkey lock [--json]` | 立即清除本机解锁会话并擦除遗留缓存 |
 | `allkey recovery [--out <path>] [--json]` | 生成离线恢复码（`AK-XXXX-...`）并导出 `<vault>.recovery.age` 应急救援包 |
 | `allkey scan [--json]` | 零泄漏盘点本机 8 大类凭据路径与权限状态（不读内容） |
@@ -365,11 +362,11 @@ allkey recovery
 
 ---
 
-## 姐妹工具推荐：搭一套 AI 时代零泄密纯 Rust 工具链
+## 姐妹工具推荐：搭一套 AI 时代零泄密Rust 工具链
 
 - **`allkey`** 管好「进门收纳与日常盲用」：用标准 `age` 加密盒统一管理所有密码、API Key、SSH、WireGuard 与 `.p8` 私钥，让 AI 干活、整理备忘录全程看不到明文。
 - **[`safepush`](https://github.com/jqlong17/safepush)** 把守「最后一道 GitHub 出站大门」：一次 `safepush init --global` 挂载全局 Git 钩子，新旧仓库与 AI 自建仓库每次 `git push` 前毫秒级拦截 45+ 密钥、本机路径 / 真实 IP / 私人域名与邮箱、误提 `.env` / `.p8` 及照片 GPS EXIF；一旦拦下密钥，直接提示用 `allkey set <KEY_NAME>` 收进加密盒再推送。
-- **[`bot2bot`](https://github.com/jqlong17/bot2bot)** 负责「多机 AI 自主协作」：与 `allkey` + `safepush` 搭配，组成完整的「密钥盲用 + 多机协作 + 零泄密出站」纯 Rust 生产力底座。
+- **[`bot2bot`](https://github.com/jqlong17/bot2bot)** 负责「多机 AI 自主协作」：与 `allkey` + `safepush` 搭配，组成完整的「密钥盲用 + 多机协作 + 零泄密出站」Rust 生产力底座。
 
 ---
 

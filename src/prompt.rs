@@ -1,10 +1,11 @@
-//! Only `run` may opt into desktop prompts. Piped input always belongs to the child.
+//! `run` may opt into desktop prompts with pipes. Interactive management commands
+//! use local device verification when an enrolled local desktop terminal is available.
 use crate::apply::is_interactive_tty;
 use crate::error::{AppError, Result};
 use crate::paths::{cache_dir, ensure_dir_secure, load_config};
 use crate::session::{
     available_passphrase, load_cached_passphrase, prompt_passphrase, store_passphrase,
-    vault_account_id, vault_locked, DEFAULT_TTL_SECS,
+    vault_account_id, vault_locked,
 };
 use crate::vault::{load_vault, VaultData};
 use clap::ValueEnum;
@@ -22,11 +23,15 @@ mod windows;
 #[cfg(windows)]
 use windows as desktop;
 #[cfg(any(target_os = "linux", all(test, unix)))]
-mod linux;
+pub(crate) mod linux;
 #[cfg(target_os = "linux")]
 use linux as desktop;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
+const SHARED_MINUTES: u64 = 15;
+#[cfg(any(target_os = "linux", windows))]
+const SCOPE_NOTE: &str =
+    "Run once by default. Sharing unlocks the whole vault for other commands by this OS user.";
 
 #[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
 pub enum PromptMode {
@@ -52,10 +57,11 @@ impl PromptMode {
         }
     }
 
-    fn route(self, tty: bool, remote: bool, ci: bool) -> Self {
+    fn route(self, tty: bool, remote: bool, ci: bool, enrolled: bool) -> Self {
         match self {
             Self::Never => Self::Never,
             Self::Auto | Self::Gui if ci => Self::Never,
+            Self::Auto if !remote && enrolled => Self::Gui,
             Self::Auto | Self::Tty if tty => Self::Tty,
             Self::Auto | Self::Gui if !remote => Self::Gui,
             _ => Self::Never,
@@ -83,6 +89,69 @@ fn unavailable() -> AppError {
     )
 }
 
+/// Resolve a passphrase for an interactive management command. Existing env/session
+/// credentials win; on an enrolled local desktop terminal, use system verification
+/// before falling back to hidden terminal input.
+pub(crate) fn resolve_interactive_passphrase(path: &Path) -> Result<Zeroizing<String>> {
+    if let Some(password) = available_passphrase(path)? {
+        return Ok(password);
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    if command_may_prompt_device(
+        command_terminal(),
+        remote_session(),
+        std::env::var_os("CI").is_some(),
+        path.is_file() && desktop::local_desktop(),
+    ) {
+        let deadline = Instant::now() + TIMEOUT;
+        if device_offered(path, deadline)? {
+            let (_lock, waited) = vault_prompt_lock(path, deadline)?;
+            if let Some(password) = available_passphrase(path)? {
+                return Ok(password);
+            }
+            if waited {
+                return Err(vault_locked());
+            }
+            let description = command_description(path);
+            return device_passphrase(path, &description, deadline);
+        }
+    }
+    prompt_passphrase("Master passphrase: ")
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+fn command_may_prompt_device(terminal: bool, remote: bool, ci: bool, local_desktop: bool) -> bool {
+    terminal && !remote && !ci && local_desktop
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn command_terminal() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal()
+        || std::io::stdout().is_terminal()
+        || std::io::stderr().is_terminal()
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn command_description(path: &Path) -> String {
+    let vault = path.file_name().and_then(|p| p.to_str()).unwrap_or("?");
+    format!(
+        "Unlock this allkey vault for an interactive command\nVault: {}",
+        label(vault)
+    )
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn device_passphrase(
+    path: &Path,
+    description: &str,
+    deadline: Instant,
+) -> Result<Zeroizing<String>> {
+    let reason = format!("{description}\nScope: this command only");
+    let vault = path.to_owned();
+    wait_for_prompt(deadline, move || crate::device::unlock(&vault, &reason))
+}
+
 pub(crate) fn load_for_run(
     path: &Path,
     mode: PromptMode,
@@ -96,14 +165,19 @@ pub(crate) fn load_for_run(
     }
 
     // A piped child may still have a controlling terminal. Never open it on a pipe.
-    let remote = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
-        .iter()
-        .any(|key| std::env::var_os(key).is_some());
-    match mode.route(
-        is_interactive_tty(),
-        remote,
-        std::env::var_os("CI").is_some(),
-    ) {
+    let remote = remote_session();
+    let ci = std::env::var_os("CI").is_some();
+    let deadline = Instant::now() + TIMEOUT;
+    #[cfg(any(target_os = "macos", windows))]
+    let enrolled = matches!(mode, PromptMode::Auto | PromptMode::Gui)
+        && !remote
+        && !ci
+        && path.is_file()
+        && desktop::local_desktop()
+        && device_offered(path, deadline)?;
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let enrolled = false;
+    match mode.route(is_interactive_tty(), remote, ci, enrolled) {
         PromptMode::Tty => load_vault(path, &prompt_passphrase("Master passphrase: ")?),
         PromptMode::Gui => {
             if !path.is_file() {
@@ -111,12 +185,7 @@ pub(crate) fn load_for_run(
                     "Vault not found. Run `allkey init` first.",
                 ));
             }
-            let description = request_description(program, keys, presets, all);
-            let dir = cache_dir()?;
-            ensure_dir_secure(&dir)?;
-            let lock_path = dir.join(format!("prompt-{}.lock", vault_account_id(path)));
-            let deadline = Instant::now() + TIMEOUT;
-            let (_lock, waited) = lock_prompt(&lock_path, deadline)?;
+            let (_lock, waited) = vault_prompt_lock(path, deadline)?;
             if let Some(password) = load_cached_passphrase(path)? {
                 return load_vault(path, &password);
             }
@@ -124,7 +193,10 @@ pub(crate) fn load_for_run(
             if waited {
                 return Err(vault_locked());
             }
-            let answer = desktop::ask(&description, deadline)?;
+            let request = Request::new(path, program, keys, presets, all);
+            #[cfg(not(target_os = "macos"))]
+            let request = request.description();
+            let answer = desktop::ask(path, &request, enrolled, deadline)?;
             if Instant::now() >= deadline {
                 return Err(timeout());
             }
@@ -133,12 +205,105 @@ pub(crate) fn load_for_run(
             }
             let vault = load_vault(path, &answer.password)?;
             if answer.remember {
-                store_passphrase(path, &answer.password, DEFAULT_TTL_SECS, false)?;
+                store_passphrase(path, &answer.password, SHARED_MINUTES * 60, false)?;
             }
             Ok(vault)
         }
         _ => Err(vault_locked()),
     }
+}
+
+fn remote_session() -> bool {
+    ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some())
+}
+
+pub(crate) fn device_terminal_lock(path: &Path) -> Result<File> {
+    if !is_interactive_tty() || remote_session() || std::env::var_os("CI").is_some() {
+        return Err(AppError::new(
+            "device_unavailable",
+            "Use a local interactive desktop terminal.",
+        ));
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    if desktop::local_desktop() {
+        return vault_prompt_lock(path, Instant::now() + TIMEOUT).map(|(guard, _)| guard);
+    }
+    let _ = path;
+    Err(AppError::new(
+        "device_unavailable",
+        "Device unlock requires a local Mac or Windows desktop.",
+    ))
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn device_offered(path: &Path, deadline: Instant) -> Result<bool> {
+    let vault = path.to_owned();
+    // A missing or inaccessible binding still permits manual passphrase entry.
+    wait_for_prompt(deadline, move || {
+        Ok(crate::device::enrolled(&vault).unwrap_or(false))
+    })
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+fn device_reason(description: &str, remember: bool) -> String {
+    if remember {
+        format!("Share this vault for {SHARED_MINUTES} minutes with other commands by this OS user\n{description}")
+    } else {
+        format!("Run once\n{description}")
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn device_answer(
+    path: &Path,
+    description: &str,
+    remember: bool,
+    deadline: Instant,
+) -> Result<Answer> {
+    let reason = device_reason(description, remember);
+    let vault = path.to_owned();
+    let password = wait_for_prompt(deadline, move || crate::device::unlock(&vault, &reason))?;
+    Ok(Answer { password, remember })
+}
+
+// Native authentication can outlive the dialog deadline. Only the caller can
+// start a child or write a session, so a late result cannot grant access.
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
+fn wait_for_prompt<T: Send + 'static>(
+    deadline: Instant,
+    verify: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    if Instant::now() >= deadline {
+        return Err(timeout());
+    }
+    let (send, recv) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let result = if Instant::now() < deadline {
+                verify()
+            } else {
+                Err(timeout())
+            };
+            let _ = send.send(result);
+        })
+        .map_err(|_| unavailable())?;
+    match recv.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(_) if Instant::now() >= deadline => Err(timeout()),
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(timeout()),
+        Err(_) => Err(unavailable()),
+    }
+}
+
+fn vault_prompt_lock(path: &Path, deadline: Instant) -> Result<(File, bool)> {
+    let dir = cache_dir()?;
+    ensure_dir_secure(&dir)?;
+    lock_prompt(
+        &dir.join(format!("prompt-{}.lock", vault_account_id(path))),
+        deadline,
+    )
 }
 
 fn lock_prompt(path: &Path, deadline: Instant) -> Result<(File, bool)> {
@@ -169,51 +334,87 @@ fn lock_prompt(path: &Path, deadline: Instant) -> Result<(File, bool)> {
     }
 }
 
-fn request_description(program: &str, keys: &[String], presets: &[String], all: bool) -> String {
-    // Keep untrusted labels out of markup, control sequences and pinentry commands.
-    fn label(text: &str) -> String {
-        let mut safe: String = text
-            .chars()
-            .take(48)
-            .map(|c| {
-                if c.is_alphanumeric() || "._-+".contains(c) {
-                    c
-                } else {
-                    '?'
-                }
-            })
-            .collect();
-        if text.chars().nth(48).is_some() {
-            safe.push_str("...");
-        }
-        safe
-    }
-    let name = Path::new(program)
-        .file_name()
-        .and_then(|p| p.to_str())
-        .unwrap_or("?");
-    let mut description = format!("Program: {}\n", label(name));
-    if all {
-        description.push_str("Requests ALL key-value secrets");
-    } else {
-        let entries = keys
-            .iter()
-            .map(|k| label(k))
-            .chain(presets.iter().map(|p| format!("preset {}", label(p))));
-        let mut names = entries.take(3).collect::<Vec<_>>().join(", ");
+struct Request {
+    program: String,
+    vault: String,
+    keys: Vec<String>,
+    presets: Vec<String>,
+    more: usize,
+    all: bool,
+}
+
+impl Request {
+    const LIMIT: usize = 3;
+
+    fn new(path: &Path, program: &str, keys: &[String], presets: &[String], all: bool) -> Self {
+        let filename = |p: &Path| label(p.file_name().and_then(|s| s.to_str()).unwrap_or("?"));
         let count = keys.len() + presets.len();
-        if count > 3 {
-            names.push_str(&format!(" (+{} more)", count - 3));
+        let keys: Vec<_> = keys
+            .iter()
+            .take(Self::LIMIT)
+            .map(|key| label(key))
+            .collect();
+        let presets = presets
+            .iter()
+            .take(Self::LIMIT - keys.len())
+            .map(|p| label(p))
+            .collect();
+        Self {
+            program: filename(Path::new(program)),
+            vault: filename(path),
+            keys,
+            presets,
+            more: count.saturating_sub(Self::LIMIT),
+            all,
         }
-        description.push_str(&format!("Requests: {names}"));
     }
-    description
+
+    fn items(&self, preset: &str) -> Vec<String> {
+        self.keys
+            .iter()
+            .cloned()
+            .chain(self.presets.iter().map(|p| format!("{preset} {p}")))
+            .collect()
+    }
+
+    fn description(&self) -> String {
+        let mut text = format!("Program: {}\nVault: {}\n", self.program, self.vault);
+        if self.all {
+            text.push_str("Requests ALL key-value secrets");
+        } else {
+            text.push_str("Requests: ");
+            text.push_str(&self.items("preset").join(", "));
+            if self.more > 0 {
+                text.push_str(&format!(" (+{} more)", self.more));
+            }
+        }
+        text
+    }
+}
+
+// Keep untrusted labels out of markup, control sequences and pinentry commands.
+fn label(text: &str) -> String {
+    let mut safe: String = text
+        .chars()
+        .take(48)
+        .map(|c| {
+            if c.is_alphanumeric() || "._-+".contains(c) {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect();
+    if text.chars().nth(48).is_some() {
+        safe.push_str("...");
+    }
+    safe
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod desktop {
     use super::*;
-    pub(super) fn ask(_: &str, _: Instant) -> Result<Answer> {
+    pub(super) fn ask(_: &Path, _: &str, _: bool, _: Instant) -> Result<Answer> {
         Err(unavailable())
     }
 }
@@ -227,16 +428,19 @@ mod tests {
     fn routes_only_interactive_terminals_or_opted_in_local_desktops() {
         for remote in [true, false] {
             for tty in [true, false] {
-                assert_eq!(Never.route(tty, remote, false), Never);
-                assert_eq!(Tty.route(tty, remote, false), if tty { Tty } else { Never });
-                assert_eq!(Auto.route(tty, remote, true), Never);
-                assert_eq!(Gui.route(tty, remote, true), Never);
+                assert_eq!(Never.route(tty, remote, false, false), Never);
                 assert_eq!(
-                    Gui.route(tty, remote, false),
+                    Tty.route(tty, remote, false, false),
+                    if tty { Tty } else { Never }
+                );
+                assert_eq!(Auto.route(tty, remote, true, false), Never);
+                assert_eq!(Gui.route(tty, remote, true, false), Never);
+                assert_eq!(
+                    Gui.route(tty, remote, false, false),
                     if remote { Never } else { Gui }
                 );
                 assert_eq!(
-                    Auto.route(tty, remote, false),
+                    Auto.route(tty, remote, false, false),
                     if tty {
                         Tty
                     } else if remote {
@@ -251,18 +455,78 @@ mod tests {
     }
 
     #[test]
+    fn enrollment_only_changes_auto_on_a_local_desktop() {
+        for tty in [false, true] {
+            assert_eq!(Auto.route(tty, false, false, true), Gui);
+            assert_eq!(
+                Auto.route(tty, true, false, true),
+                if tty { Tty } else { Never }
+            );
+            assert_eq!(Gui.route(tty, true, false, true), Never);
+            assert_eq!(
+                Tty.route(tty, false, false, true),
+                if tty { Tty } else { Never }
+            );
+            assert_eq!(Never.route(tty, false, false, true), Never);
+            assert_eq!(Auto.route(tty, false, true, true), Never);
+            assert_eq!(Gui.route(tty, false, true, true), Never);
+        }
+        assert!(device_reason("tool", false).contains("Run once"));
+        assert!(device_reason("tool", true).contains("15 minutes"));
+    }
+
+    #[test]
+    fn management_commands_use_device_only_on_local_desktop_terminals() {
+        assert!(command_may_prompt_device(true, false, false, true));
+        for (terminal, remote, ci, local_desktop) in [
+            (false, false, false, true),
+            (true, true, false, true),
+            (true, false, true, true),
+            (true, false, false, false),
+        ] {
+            assert!(!command_may_prompt_device(
+                terminal,
+                remote,
+                ci,
+                local_desktop
+            ));
+        }
+    }
+
+    #[test]
     fn description_excludes_paths_and_escapes_untrusted_labels() {
-        let text = request_description(
+        let request = Request::new(
+            Path::new("/private/example/demo.age"),
             "/private/example/tool",
             &["API_KEY".into()],
             &["ai\nGETPIN%0a".into()],
             false,
         );
         assert_eq!(
-            text,
-            "Program: tool\nRequests: API_KEY, preset ai?GETPIN?0a"
+            request.description(),
+            "Program: tool\nVault: demo.age\nRequests: API_KEY, preset ai?GETPIN?0a"
         );
-        assert!(request_description("tool", &[], &[], true).contains("ALL key-value secrets"));
+        assert!(Request::new(Path::new("demo.age"), "tool", &[], &[], true)
+            .description()
+            .contains("ALL key-value secrets"));
+    }
+
+    #[test]
+    fn native_prompt_respects_cancellation_and_the_original_deadline() {
+        let approved = wait_for_prompt(Instant::now() + TIMEOUT, || Ok(7)).unwrap();
+        assert_eq!(approved, 7);
+        let denied = wait_for_prompt(Instant::now() + TIMEOUT, || Err::<(), _>(cancelled()));
+        assert_eq!(denied.unwrap_err().code, "prompt_cancelled");
+        let expired = wait_for_prompt(
+            Instant::now() - Duration::from_millis(1),
+            || -> Result<()> { panic!("expired request must not invoke authentication") },
+        );
+        assert_eq!(expired.unwrap_err().code, "prompt_timeout");
+        let late = wait_for_prompt(Instant::now() + Duration::from_millis(10), || {
+            std::thread::sleep(Duration::from_millis(100));
+            Ok(7)
+        });
+        assert_eq!(late.unwrap_err().code, "prompt_timeout");
     }
 
     #[test]

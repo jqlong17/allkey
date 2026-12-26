@@ -97,6 +97,18 @@ pub fn save_config(cfg: &AllkeyConfig) -> Result<()> {
 /// 2. `ALLKEY_VAULT` environment variable
 /// 3. `~/.allkey/config.json` -> `vault_path`
 /// 4. `~/.allkey/vault.age`
+/// Vault cloud sync is bound to this path; CLI and environment overrides are
+/// per-invocation and must never trigger auto-sync against the wrong cloud vault.
+pub fn configured_vault_path() -> Result<PathBuf> {
+    let cfg = load_config();
+    if let Some(p) = cfg.vault_path {
+        if !p.trim().is_empty() {
+            return expand_tilde(&p);
+        }
+    }
+    Ok(allkey_dir()?.join("vault.age"))
+}
+
 pub fn resolve_vault_path(cli_override: Option<&Path>) -> Result<PathBuf> {
     if let Some(p) = cli_override {
         return expand_tilde_path(p);
