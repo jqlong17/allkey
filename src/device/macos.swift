@@ -1,9 +1,13 @@
+import CoreGraphics
 import CryptoKit
 import Foundation
 import LocalAuthentication
 import Security
 
-private let service = "allkey-device-v1"
+// Never reuse a v1 record. Earlier builds may have granted every app access.
+private let service = "allkey-device-v2"
+private let legacyService = "allkey-device-v1"
+private let reenroll: Int32 = -3
 private let failed: Int32 = -1
 private let cancelled: Int32 = -2
 
@@ -36,48 +40,57 @@ struct Binding: Codable {
     }
 }
 
-private func query(_ account: UnsafePointer<CChar>) -> [CFString: Any] {
-    [kSecClass: kSecClassGenericPassword, kSecAttrService: service,
+func activeConsole(_ session: [String: Any]?) -> Bool {
+    guard let session,
+          session[kCGSessionOnConsoleKey] as? Bool == true,
+          session[kCGSessionLoginDoneKey] as? Bool == true else { return false }
+    // This optional lock hint is absent on an unlocked desktop on some releases.
+    guard let locked = session["CGSSessionScreenIsLocked"] else { return true }
+    return locked as? Bool == false
+}
+
+@_cdecl("allkey_active_console")
+func activeConsoleNow() -> Int32 {
+    activeConsole(CGSessionCopyCurrentDictionary() as? [String: Any]) ? 1 : 0
+}
+
+private func query(_ account: UnsafePointer<CChar>, _ name: String) -> [CFString: Any] {
+    [kSecClass: kSecClassGenericPassword, kSecAttrService: name,
      kSecAttrAccount: String(cString: account)]
 }
 
-// The record is already sealed to the Secure Enclave, which enforces Touch ID.
-// Refuse to bind the record's Keychain ACL to the ad-hoc binary's CDHash, or every
-// rebuild/release would ask for the login keychain password before Touch ID.
-private func permissiveAccess() -> SecAccess? {
-    var access: SecAccess?
-    guard SecAccessCreate(service as CFString, nil, &access) == errSecSuccess,
-          let access else { return nil }
-    var list: CFArray?
-    guard SecAccessCopyACLList(access, &list) == errSecSuccess,
-          let list else { return nil }
-    for index in 0..<CFArrayGetCount(list) {
-        let acl = unsafeBitCast(CFArrayGetValueAtIndex(list, index), to: SecACL.self)
-        var apps: CFArray?
-        var description: CFString?
-        var prompt = SecKeychainPromptSelector(rawValue: 0)
-        guard SecACLCopyContents(acl, &apps, &description, &prompt) == errSecSuccess,
-              let description,
-              SecACLSetContents(acl, nil, description, []) == errSecSuccess
-        else { return nil }
-    }
-    return access
+func bindingItem(_ account: UnsafePointer<CChar>, _ record: Data) -> [CFString: Any] {
+    // SecItemAdd supplies the caller-restricted default ACL, including the owner ACL.
+    var item = query(account, service)
+    item[kSecValueData] = record
+    return item
 }
 
-private func lookup(_ account: UnsafePointer<CChar>, returning: CFString,
+private func lookup(_ account: UnsafePointer<CChar>, _ name: String, returning: CFString,
                     into result: inout CFTypeRef?) -> OSStatus {
     let silent = LAContext()
     silent.interactionNotAllowed = true
-    var search = query(account)
+    var search = query(account, name)
     search[returning] = true
     search[kSecUseAuthenticationContext] = silent
     return SecItemCopyMatching(search as CFDictionary, &result)
 }
 
+private func legacyStatus(_ account: UnsafePointer<CChar>) -> Int32 {
+    var result: CFTypeRef?
+    switch lookup(account, legacyService, returning: kSecReturnAttributes, into: &result) {
+    case errSecSuccess: return reenroll
+    case errSecItemNotFound: return 0
+    default: return failed
+    }
+}
+
 @_cdecl("allkey_device_status")
 func status(_ account: UnsafePointer<CChar>) -> Int32 {
+    let legacy = legacyStatus(account)
+    guard legacy == 0 else { return legacy }
     var result: CFTypeRef?
-    switch lookup(account, returning: kSecReturnAttributes, into: &result) {
+    switch lookup(account, service, returning: kSecReturnAttributes, into: &result) {
     case errSecSuccess: return 1
     case errSecItemNotFound: return 0
     default: return failed
@@ -86,15 +99,18 @@ func status(_ account: UnsafePointer<CChar>) -> Int32 {
 
 @_cdecl("allkey_device_revoke")
 func revoke(_ account: UnsafePointer<CChar>) -> Int32 {
-    switch SecItemDelete(query(account) as CFDictionary) {
-    case errSecSuccess, errSecItemNotFound: return 0
-    default: return failed
+    for name in [legacyService, service] {
+        switch SecItemDelete(query(account, name) as CFDictionary) {
+        case errSecSuccess, errSecItemNotFound: continue
+        default: return failed
+        }
     }
+    return 0
 }
 
 @_cdecl("allkey_device_enroll")
 func enroll(_ account: UnsafePointer<CChar>, _ bytes: UnsafePointer<UInt8>, _ count: Int) -> Int32 {
-    guard #available(macOS 14, *), SecureEnclave.isAvailable else { return failed }
+    guard #available(macOS 14, *), SecureEnclave.isAvailable, activeConsoleNow() == 1 else { return failed }
     return autoreleasepool {
         let info = Data((service + String(cString: account)).utf8)
         let context = LAContext()
@@ -107,11 +123,8 @@ func enroll(_ account: UnsafePointer<CChar>, _ bytes: UnsafePointer<UInt8>, _ co
             let binding = try Binding(password, info: info)
             var check = try binding.open(info: info, context: context)
             defer { check.resetBytes(in: 0..<check.count) }
-            guard check == password else { return failed }
-            var item = query(account)
-            item[kSecValueData] = try PropertyListEncoder().encode(binding)
-            guard let access = permissiveAccess() else { return failed }
-            item[kSecAttrAccess] = access
+            guard check == password, activeConsoleNow() == 1 else { return failed }
+            let item = bindingItem(account, try PropertyListEncoder().encode(binding))
             return SecItemAdd(item as CFDictionary, nil) == errSecSuccess ? 0 : failed
         } catch { return failure(error) }
     }
@@ -120,10 +133,12 @@ func enroll(_ account: UnsafePointer<CChar>, _ bytes: UnsafePointer<UInt8>, _ co
 @_cdecl("allkey_device_unlock")
 func unlock(_ account: UnsafePointer<CChar>, _ reason: UnsafePointer<CChar>,
             _ bytes: UnsafeMutablePointer<UInt8>, _ capacity: Int) -> Int32 {
-    guard #available(macOS 14, *), SecureEnclave.isAvailable else { return failed }
+    guard #available(macOS 14, *), SecureEnclave.isAvailable, activeConsoleNow() == 1 else { return failed }
     return autoreleasepool {
+        let legacy = legacyStatus(account)
+        guard legacy == 0 else { return legacy }
         var result: CFTypeRef?
-        guard lookup(account, returning: kSecReturnData, into: &result) == errSecSuccess,
+        guard lookup(account, service, returning: kSecReturnData, into: &result) == errSecSuccess,
               let record = result as? Data else { return failed }
         let context = LAContext()
         context.touchIDAuthenticationAllowableReuseDuration = 0
@@ -134,7 +149,7 @@ func unlock(_ account: UnsafePointer<CChar>, _ reason: UnsafePointer<CChar>,
             let info = Data((service + String(cString: account)).utf8)
             var password = try binding.open(info: info, context: context)
             defer { password.resetBytes(in: 0..<password.count) }
-            guard !password.isEmpty, password.count <= capacity else { return failed }
+            guard activeConsoleNow() == 1, !password.isEmpty, password.count <= capacity else { return failed }
             return Int32(password.copyBytes(to: UnsafeMutableBufferPointer(start: bytes, count: capacity)))
         } catch { return failure(error) }
     }

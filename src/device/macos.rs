@@ -18,6 +18,10 @@ extern "C" {
 
 fn result(status: i32) -> Result<usize> {
     match status {
+        -3 => Err(AppError::new(
+            "device_reenrollment_required",
+            "Legacy Mac binding. Confirm you know the master passphrase, then run `allkey device revoke` and `allkey device enroll` with the same --vault path in a trusted terminal.",
+        )),
         -2 => Err(cancelled()),
         n if n >= 0 => Ok(n as usize),
         _ => Err(unavailable()),
@@ -62,11 +66,16 @@ pub(super) fn unlock(account: &str, reason: &str) -> Result<Zeroizing<String>> {
 }
 
 #[test]
+fn legacy_status_requires_explicit_reenrollment() {
+    assert_eq!(result(-3).unwrap_err().code, "device_reenrollment_required");
+}
+
+#[test]
 fn secure_enclave_rejects_silent_decryption_when_available() {
     use std::process::Command;
     let dir = tempfile::tempdir().unwrap();
     let test = dir.path().join("check-device");
-    assert!(Command::new("xcrun")
+    assert!(Command::new("/usr/bin/xcrun")
         .args([
             "swiftc",
             "src/device/macos.swift",

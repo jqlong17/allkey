@@ -18,6 +18,10 @@ use objc2_foundation::{
 #[link(name = "QuartzCore", kind = "framework")]
 extern "C" {}
 
+extern "C" {
+    fn allkey_active_console() -> i32;
+}
+
 #[link(name = "Security", kind = "framework")]
 extern "C" {
     fn SessionGetInfo(session: u32, id: *mut u32, attributes: *mut u32) -> i32;
@@ -29,7 +33,9 @@ pub(super) fn local_desktop() -> bool {
     let mut flags = 0;
     // Security.framework AuthSession.h allows a null session ID for the caller query.
     let status = unsafe { SessionGetInfo(u32::MAX, std::ptr::null_mut(), &mut flags) };
-    status == 0 && flags & (GRAPHIC_ACCESS | REMOTE) == GRAPHIC_ACCESS
+    status == 0
+        && flags & (GRAPHIC_ACCESS | REMOTE) == GRAPHIC_ACCESS
+        && unsafe { allkey_active_console() == 1 }
 }
 
 fn unlock_icon(zh: bool) -> Option<Retained<NSImage>> {
@@ -199,6 +205,9 @@ pub(super) fn ask(
         let mut use_device = enrolled;
         let mut share = false;
         loop {
+            if !local_desktop() {
+                return Err(unavailable());
+            }
             let alert = NSAlert::new(mtm);
             alert.setMessageText(&text("解锁 allkey", "Unlock allkey"));
             alert.setInformativeText(&text(
@@ -243,7 +252,10 @@ pub(super) fn ask(
                 alert.window().setInitialFirstResponder(Some(input));
             }
 
-            let stop = RcBlock::new(|_| {
+            let stop = RcBlock::new(move |_| {
+                if Instant::now() < deadline && local_desktop() {
+                    return;
+                }
                 if let Some(mtm) = MainThreadMarker::new() {
                     NSApplication::sharedApplication(mtm).stopModalWithCode(NSModalResponseAbort);
                 }
@@ -254,7 +266,9 @@ pub(super) fn ask(
                 .as_secs_f64();
             // A default-mode timer would not fire inside the modal event loop.
             let timer = unsafe {
-                let timer = NSTimer::timerWithTimeInterval_repeats_block(seconds, false, &stop);
+                // Poll at most a second apart, with the last tick on the original deadline.
+                let interval = seconds / seconds.ceil().max(1.0);
+                let timer = NSTimer::timerWithTimeInterval_repeats_block(interval, true, &stop);
                 NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSModalPanelRunLoopMode);
                 timer
             };
@@ -271,7 +285,7 @@ pub(super) fn ask(
                 use_device = false;
                 continue;
             }
-            if response != NSAlertFirstButtonReturn {
+            if response != NSAlertFirstButtonReturn || !local_desktop() {
                 if let Some(field) = field {
                     field.setStringValue(ns_string!(""));
                 }

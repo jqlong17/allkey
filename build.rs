@@ -1,7 +1,7 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn xcrun(args: &[&str]) -> PathBuf {
-    let output = Command::new("xcrun").args(args).output().expect("xcrun");
+    let output = Command::new("/usr/bin/xcrun").args(args).output().expect("xcrun");
     assert!(
         output.status.success(),
         "Install the Xcode command line tools"
@@ -14,6 +14,9 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
+
+    println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
+    println!("cargo:rerun-if-env-changed=SDKROOT");
 
     // Link CryptoKit into the CLI without shipping a helper or running a Swift interpreter.
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());

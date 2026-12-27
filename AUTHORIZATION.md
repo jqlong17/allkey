@@ -20,7 +20,7 @@ allkey device enroll
 allkey run --prompt auto -k GITHUB_TOKEN -- gh repo list
 ```
 
-1. `status` 只查本机记录，返回 `enrolled`、`not_enrolled` 或 `unsupported`。它不会发起验证，也不保证硬件当前可用。Linux 跳过绑定即可。
+1. `status` 只查本机记录，返回 `enrolled`、`not_enrolled` 或 `unsupported`。它不会发起验证，也不保证硬件当前可用。旧版 Mac 绑定会返回 `device_reenrollment_required`。Linux 跳过绑定即可。
 2. 在支持的 Mac 或 Windows 电脑上，`enroll` 要求重新隐藏输入主密码。allkey 先验证能打开保险库，再用系统验证试解封，成功后才保存绑定。已有会话和环境变量都不能替代这一步。
 3. 若已有有效会话，示例中的 `run` 会直接执行。想立即体验验证流程，先确认其他任务不再需要本次会话，再执行 `allkey lock`。新建保险库可用 `allkey init --no-unlock` 跳过自动解锁。
 
@@ -62,6 +62,13 @@ allkey run --prompt auto -k GITHUB_TOKEN -- gh repo list
 | Linux | `device status` 返回 `unsupported`。本地 X11 或 Wayland 桌面需安装 `/usr/bin` 下的 `pinentry-qt`、`pinentry-gnome3` 或 `pinentry-gtk-2` | 优先 Secret Service，查缓存只检索已解锁条目。也可用 `keyutils` 提供的内核密钥环 `keyctl`。无桌面时走终端或预先解锁 |
 
 Linux 按 `pinentry-qt`、`pinentry-gnome3`、`pinentry-gtk-2` 的顺序选择第一个已安装的前端。GNOME 在系统提示框（GCR 3 或 4）中提供默认未勾选的 **Share this vault for 15 minutes**，Qt 和 GTK 2 提供单独的按钮。在 pinentry 中输入保险库主密码时，再核对一次确认按钮上的授权范围。系统指纹服务 `fprintd` 验证成功也不能替代这一步。
+
+### Mac 绑定升级和信任边界
+
+- 新绑定使用登录钥匙串的默认应用访问控制。重新编译或更换临时签名的程序可能需要钥匙串再次授权，或导致设备读取失败。请先确认程序来源。设备验证仍要求用户在场。
+- 早期预览版的 v1 条目可能允许同一用户的其他程序读取封装记录，并发起带有自定义说明的系统验证。只确认自己刚发起的请求。新版本不会用旧记录解锁。遇到 `device_reenrollment_required` 时，先确认掌握主密码，再在可信终端对同一保险库执行 `allkey device revoke` 和 `allkey device enroll`。自定义路径须在两条命令中指定相同的 `--vault`。即使新旧记录同时存在，也先提示迁移。普通 `run` 在需要提示时仍可使用主密码。不会自动删除旧条目或迁移主密码。
+- 撤销删除钥匙串中的本机记录，无法召回已经复制的封装记录，也不会结束共享会话。若怀疑已向其他程序授权，请另行处理可能泄露的凭据。
+- 弹窗要求已登录的本机控制台。应用会定期检查控制台状态并拒绝已知锁屏。部分 macOS 版本不提供锁屏标记，因此锁屏检测只能作为辅助检查。
 
 ### 在 Linux 桌面验证授权范围
 
@@ -130,7 +137,7 @@ allkey device enroll
 allkey run --prompt auto -k GITHUB_TOKEN -- gh repo list
 ```
 
-1. Status checks only for a local record. It returns `enrolled`, `not_enrolled` or `unsupported` without testing hardware availability. Skip enrollment on Linux.
+1. Status checks only for a local record. It returns `enrolled`, `not_enrolled` or `unsupported` without testing hardware availability. Legacy Mac records return `device_reenrollment_required`. Skip enrollment on Linux.
 2. On a supported Mac or Windows PC, enter the master passphrase again and approve the system request. Enrollment verifies the vault and tests unsealing before saving the binding. A cached session or environment variable cannot authorize enrollment.
 3. If a session is already active, `run` skips the dialog. To try verification immediately, run `allkey lock` once other jobs no longer need that session. For a new vault, `init --no-unlock` skips the initial session.
 
@@ -171,6 +178,13 @@ Check the program and vault filenames and up to three key or preset names. Addit
 | Linux | No device enrollment. Local X11 or Wayland sessions need `pinentry-qt`, `pinentry-gnome3` or `pinentry-gtk-2` in `/usr/bin` | Secret Service cache reads search unlocked entries only. The kernel keyring via `keyctl` from `keyutils` is also supported. On headless systems use a terminal or unlock ahead of time |
 
 Linux checks for `pinentry-qt`, `pinentry-gnome3` and `pinentry-gtk-2` in that order and uses the first one it finds. The GNOME system prompt (GCR 3 or 4) leaves **Share this vault for 15 minutes** unchecked by default. Qt and GTK 2 offer separate buttons. Enter the vault master passphrase in pinentry and check the scope on the approval button. A successful system fingerprint check with `fprintd` cannot unlock an allkey vault on Linux.
+
+### Mac binding upgrades and trust boundaries
+
+- New bindings use the login Keychain’s default application access controls. Rebuilding or replacing an ad-hoc signed executable may require renewed Keychain authorization or prevent reading a binding. Verify the build first. Private key use still requires user presence.
+- Some v1 preview builds allowed other apps running as the same user to read the sealed record and request system verification with their own explanation. Only approve requests you initiated. This version will not unlock with v1 records. On `device_reenrollment_required`, make sure you know the master passphrase, then run `allkey device revoke` followed by `allkey device enroll` for the same vault in a trusted terminal. Use the same `--vault` path on both commands. A legacy record takes precedence even if a new binding exists. When prompted by `run`, you can still use the master passphrase. No automatic deletion or migration occurs.
+- Revocation removes the local Keychain record. It cannot recall previously copied records or end shared sessions. Address any potentially exposed credentials separately if you suspect an unintended approval.
+- Prompts require a logged-in local console. The dialog periodically rechecks the session and rejects a reported screen lock. Some macOS versions omit the lock hint, so lock detection is best effort.
 
 ### Check authorization scope on a Linux desktop
 
