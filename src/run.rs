@@ -469,6 +469,34 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    #[cfg(unix)]
+    #[test]
+    fn owned_vault_is_dropped_before_the_child_starts() {
+        struct TrackedVault(VaultData, std::path::PathBuf);
+        impl std::borrow::Borrow<VaultData> for TrackedVault {
+            fn borrow(&self) -> &VaultData {
+                &self.0
+            }
+        }
+        impl Drop for TrackedVault {
+            fn drop(&mut self) {
+                std::fs::write(&self.1, b"").unwrap();
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("dropped");
+        let command = [
+            "/bin/test".into(),
+            "-f".into(),
+            marker.display().to_string(),
+        ];
+        let vault = TrackedVault(VaultData::new(), marker);
+        assert_eq!(
+            run_with_redaction(vault, &[], &[], true, &command).unwrap(),
+            0
+        );
+    }
+
     #[test]
     fn test_encoded_variant_redaction() {
         let mut map = BTreeMap::new();

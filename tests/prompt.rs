@@ -59,6 +59,27 @@ fn redirected_run_never_reads_the_terminal_or_prompts_over_ssh() {
 }
 
 #[test]
+fn redirected_management_commands_do_not_open_the_controlling_terminal() {
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir(home.path().join(".allkey")).unwrap();
+    fs::write(home.path().join(".allkey/vault.age"), b"locked fixture").unwrap();
+    for args in [
+        &["list"][..],
+        &["rm", "SAMPLE"],
+        &["set", "SAMPLE", "--stdin"],
+        &["notes", "mask", "--stdin"],
+        &["unlock"],
+        &["init", "--force"],
+    ] {
+        let out = allkey(home.path()).args(args).arg("--json").output().unwrap();
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        let error: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(error["error"], "vault_locked");
+    }
+}
+
+#[test]
 fn available_credentials_skip_gui_preserve_stdin_and_do_not_forward_master_passphrase() {
     use std::io::Write;
     let home = tempfile::tempdir().unwrap();
@@ -99,20 +120,152 @@ fn available_credentials_skip_gui_preserve_stdin_and_do_not_forward_master_passp
     assert!(out.stderr.is_empty());
 }
 
+#[test]
+fn excessive_ttl_is_rejected_before_writing_or_prompting() {
+    let home = tempfile::tempdir().unwrap();
+    for args in [&["init"][..], &["unlock"], &["unlock", "--device"]] {
+        let out = allkey(home.path())
+            .args(args)
+            .args(["--ttl", "18446744073709551615", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        let error: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(error["error"], "invalid_input");
+    }
+    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
-fn missing_expiry_metadata_cannot_authorize_secret_service_lookup() {
+fn linux_session_does_not_search_path_for_helpers() {
     use std::os::unix::fs::PermissionsExt;
     let home = tempfile::tempdir().unwrap();
-    let helper = home.path().join("secret-tool");
-    fs::write(&helper, "#!/bin/sh\n: > \"$ALLKEY_HOME/queried\"\n").unwrap();
-    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    for name in ["secret-tool", "keyctl"] {
+        let helper = home.path().join(name);
+        fs::write(&helper, "#!/bin/sh\n: > \"$ALLKEY_HOME/queried\"\n").unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let out = allkey(home.path())
         .env_remove("ALLKEY_DISABLE_KEYRING")
         .env("PATH", home.path())
+        .env("ALLKEY_TEST_HELPERS", home.path())
         .args(["run", "--non-interactive", "--all", "--", "must-not-start"])
         .output()
         .unwrap();
     assert!(String::from_utf8_lossy(&out.stderr).contains("vault_locked"));
     assert!(!home.path().join("queried").exists());
+}
+
+#[test]
+fn device_operations_require_a_local_terminal_even_with_an_environment_passphrase() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".allkey");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("vault.age"), b"locked test vault").unwrap();
+    for args in [
+        ["device", "enroll"],
+        ["device", "revoke"],
+        ["unlock", "--device"],
+    ] {
+        let out = allkey(home.path())
+            .env("ALLKEY_PASSPHRASE", "synthetic-only")
+            .env_remove("CI")
+            .env_remove("SSH_CONNECTION")
+            .env_remove("SSH_CLIENT")
+            .env_remove("SSH_TTY")
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        let error: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(error["error"], "device_unavailable");
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("synthetic-only"));
+    }
+    assert!(!home.path().join(".cache/allkey").exists());
+    let out = allkey(home.path())
+        .args(["unlock", "--device", "--allow-file-cache"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn device_status_only_returns_binding_metadata() {
+    let home = tempfile::tempdir().unwrap();
+    let out = allkey(home.path())
+        .args(["device", "status", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let payload: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(payload.as_object().unwrap().len(), 2);
+    #[cfg(target_os = "macos")]
+    assert_eq!(payload["backend"], "macos-secure-enclave");
+    #[cfg(windows)]
+    assert_eq!(payload["backend"], "windows-hello");
+    #[cfg(any(target_os = "macos", windows))]
+    assert_eq!(payload["status"], "not_enrolled");
+    #[cfg(not(any(target_os = "macos", windows)))]
+    assert_eq!(payload["status"], "unsupported");
+    assert!(!home.path().join(".cache/allkey").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_session_uses_dpapi_without_powershell_modules() {
+    let home = tempfile::tempdir().unwrap();
+    let cmd = || {
+        let mut command = allkey(home.path());
+        command.env("PSModulePath", home.path()).env("CI", "1");
+        command
+    };
+    let pass = " synthetic session 密码 🔒 ";
+    let init = cmd()
+        .env("ALLKEY_PASSPHRASE", pass)
+        .args(["init", "--no-unlock", "--json"])
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    let unlock = cmd()
+        .env("ALLKEY_PASSPHRASE", pass)
+        .args(["unlock", "--ttl", "900", "--json"])
+        .output()
+        .unwrap();
+    assert!(unlock.status.success());
+    let response: serde_json::Value = serde_json::from_slice(&unlock.stdout).unwrap();
+    assert_eq!(response["backend"], "windows-dpapi");
+    assert!(cmd()
+        .args(["list", "--json"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(cmd()
+        .args(["lock", "--json"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let locked = cmd()
+        .args([
+            "run",
+            "--non-interactive",
+            "--all",
+            "--",
+            "cmd",
+            "/c",
+            "exit",
+        ])
+        .output()
+        .unwrap();
+    assert!(!locked.status.success());
+    assert!(String::from_utf8_lossy(&locked.stderr).contains("vault_locked"));
 }

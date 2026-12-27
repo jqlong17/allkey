@@ -1,4 +1,6 @@
-use crate::access::{execute_copy, execute_reveal, DEFAULT_CLIPBOARD_TTL_SECS};
+use crate::access::{
+    execute_copy, execute_reveal, is_strict_interactive_tty, DEFAULT_CLIPBOARD_TTL_SECS,
+};
 use crate::apply::{
     apply_presets, confirm_apply_interactive, is_interactive_tty, verify_apply_authorization,
     ApplyAuthMode,
@@ -8,6 +10,7 @@ use crate::cloud::{
     cloud_off, cloud_pull, cloud_push, cloud_status, maybe_auto_sync, setup_dir, setup_github,
     setup_icloud, setup_webdav, AutoSyncOutcome, CloudActionReport,
 };
+use crate::device;
 use crate::error::{AppError, Result};
 use crate::import::import_target;
 use crate::mcp::run_mcp_stdio;
@@ -20,11 +23,11 @@ use crate::notes_blind::{
     commit_note_session, list_notes, mask_note_and_create_session, parse_mapping_json,
     NoteMaskSource,
 };
-use crate::paths::{
-    expand_tilde_path, load_config, resolve_vault_path, save_config, AllkeyConfig,
-};
+use crate::paths::{expand_tilde_path, resolve_vault_path};
 use crate::presets::{find_preset, infer_preset_for_key, PRESETS};
-use crate::prompt::{load_for_exec, load_for_run, PromptMode};
+use crate::prompt::{
+    load_for_run, resolve_interactive_passphrase, verify_exec_authorization, PromptMode,
+};
 use crate::run::{exec_direct, run_with_redaction};
 use crate::scan::scan_local_credentials;
 use crate::session::{
@@ -61,13 +64,23 @@ pub struct Cli {
     pub command: Commands,
 }
 
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum DeviceAction {
+    /// Bind this vault to the local device after fresh master passphrase and system verification
+    Enroll,
+    /// Check for a local binding without requesting authentication
+    Status,
+    /// Delete the local binding without changing the current unlock session
+    Revoke,
+}
+
 /// Shared arguments for `allkey run` (redacted) and `allkey exec` (direct unredacted).
 #[derive(Debug, Args)]
 pub struct RunArgs {
-    /// Locked vault prompt (default: tty). Auto uses a local desktop when stdin or stderr is piped
+    /// Locked vault prompt (default: tty). Auto prefers an enrolled local device, then a TTY or desktop
     #[arg(long, value_enum)]
     pub prompt: Option<PromptMode>,
-    /// Never prompt for the master passphrase, even when stdin and stderr are terminals
+    /// Skip interactive authorization, even with a terminal or an enrolled device
     #[arg(long)]
     pub non_interactive: bool,
     /// Specific secret key name(s) to inject (repeatable)
@@ -82,6 +95,51 @@ pub struct RunArgs {
     /// Command and arguments after `--`
     #[arg(last = true, required = true)]
     pub command: Vec<String>,
+}
+
+impl RunArgs {
+    fn execute(self, path: &Path, unredacted: bool) -> Result<i32> {
+        if !self.all && self.keys.is_empty() && self.presets.is_empty() {
+            return Err(AppError::invalid_input(
+                "Specify at least one of -k <NAME>, --preset <PRESET>, or --all",
+            ));
+        }
+        let program = self
+            .command
+            .first()
+            .ok_or_else(|| AppError::invalid_input("Missing command"))?;
+        let mode = PromptMode::resolve(self.non_interactive, self.prompt)?;
+        let exec = if unredacted {
+            // A configured GUI default cannot opt a piped exec into a fresh approval.
+            let explicit = self
+                .prompt
+                .filter(|_| !self.non_interactive)
+                .unwrap_or(PromptMode::Never);
+            let has_env =
+                std::env::var("ALLKEY_PASSPHRASE").is_ok_and(|pw| !Zeroizing::new(pw).is_empty());
+            Some(verify_exec_authorization(
+                explicit,
+                is_strict_interactive_tty(),
+                has_env,
+            )?)
+        } else {
+            None
+        };
+        let vault = load_for_run(
+            path,
+            mode,
+            program,
+            &self.keys,
+            &self.presets,
+            self.all,
+            exec,
+        )?;
+        if unredacted {
+            exec_direct(vault, &self.keys, &self.presets, self.all, &self.command)
+        } else {
+            run_with_redaction(vault, &self.keys, &self.presets, self.all, &self.command)
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -106,6 +164,9 @@ pub enum Commands {
     },
     /// Unlock vault into OS-native / kernel-memory credential cache (Keychain / DPAPI / secret-tool / keyctl)
     Unlock {
+        /// Authenticate with an enrolled local device instead of entering the master passphrase
+        #[arg(long, conflicts_with = "allow_file_cache")]
+        device: bool,
         /// Session expiration TTL in seconds (default: 28800 = 8h)
         #[arg(long, default_value_t = DEFAULT_TTL_SECS)]
         ttl: u64,
@@ -116,7 +177,15 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Clear cached master passphrase from OS-native session storage
+    /// Manage per-vault device unlock on macOS or Windows
+    Device {
+        #[arg(value_enum)]
+        action: DeviceAction,
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Clear the unlock session, keeping any device enrollment
     Lock {
         /// Output structured JSON
         #[arg(long)]
@@ -311,7 +380,7 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Generate a high-entropy offline recovery code and export an emergency `.recovery.age` backup
+    /// Export an emergency backup. Requires a terminal on all three streams and a fresh master passphrase
     Recovery {
         /// Output path for the recovery-encrypted vault backup (default: <vault>.recovery.age)
         #[arg(long, value_name = "PATH")]
@@ -498,9 +567,23 @@ pub enum NotesCommand {
     },
 }
 
+fn recovery_terminal(interactive: bool, stdout_tty: bool) -> bool {
+    interactive && stdout_tty
+}
+
+#[test]
+fn recovery_also_requires_terminal_output() {
+    assert!(recovery_terminal(true, true));
+    assert!(!recovery_terminal(true, false));
+    assert!(!recovery_terminal(false, true));
+}
+
 pub fn execute(cli: Cli) -> Result<i32> {
     let vault_path = resolve_vault_path(cli.vault.as_deref())?;
 
+    if let Commands::Init { ttl, .. } | Commands::Unlock { ttl, .. } = &cli.command {
+        crate::session::session_ttl(*ttl)?;
+    }
     match cli.command {
         Commands::Init {
             force,
@@ -518,15 +601,6 @@ pub fn execute(cli: Cli) -> Result<i32> {
             let passphrase = prompt_new_passphrase()?;
             let mut vault = VaultData::new();
             save_vault(&vault_path, &mut vault, &passphrase)?;
-
-            // If user explicitly passed --vault on init and ALLKEY_VAULT is not overriding, save in config.json
-            if let Some(custom) = cli.vault.as_ref() {
-                if std::env::var("ALLKEY_VAULT").is_err() {
-                    let mut cfg: AllkeyConfig = load_config();
-                    cfg.vault_path = Some(custom.display().to_string());
-                    let _ = save_config(&cfg);
-                }
-            }
 
             let mut unlocked = false;
             let mut unlock_backend: Option<String> = None;
@@ -593,7 +667,36 @@ pub fn execute(cli: Cli) -> Result<i32> {
             Ok(0)
         }
 
+        Commands::Device {
+            action,
+            json: as_json,
+        } => {
+            let status = match action {
+                DeviceAction::Status if device::BACKEND.is_none() => "unsupported",
+                DeviceAction::Status if device::enrolled(&vault_path)? => "enrolled",
+                DeviceAction::Status => "not_enrolled",
+                DeviceAction::Enroll => {
+                    let _guard = crate::prompt::device_terminal_lock(&vault_path)?;
+                    device::enroll(&vault_path)?;
+                    "enrolled"
+                }
+                DeviceAction::Revoke => {
+                    let _guard = crate::prompt::device_terminal_lock(&vault_path)?;
+                    device::revoke(&vault_path)?;
+                    "revoked"
+                }
+            };
+            if as_json {
+                println!("{}", json!({ "status": status, "backend": device::BACKEND }));
+            } else {
+                let backend = device::BACKEND.unwrap_or("none");
+                println!("Device unlock ({backend}): {status}");
+            }
+            Ok(0)
+        }
+
         Commands::Unlock {
+            device,
             ttl,
             allow_file_cache,
             json: as_json,
@@ -604,7 +707,17 @@ pub fn execute(cli: Cli) -> Result<i32> {
                     vault_path.display()
                 )));
             }
-            let passphrase = if let Ok(env_pw) = std::env::var("ALLKEY_PASSPHRASE") {
+            let device_guard = device
+                .then(|| crate::prompt::device_terminal_lock(&vault_path))
+                .transpose()?;
+            let passphrase = if let Some((_, deadline)) = &device_guard {
+                let reason = format!(
+                    "{}\nShare the entire vault with this OS user for {} seconds",
+                    crate::prompt::command_description(&vault_path, "unlock --device"),
+                    ttl.max(1)
+                );
+                crate::prompt::device_passphrase(&vault_path, reason, *deadline)?
+            } else if let Ok(env_pw) = std::env::var("ALLKEY_PASSPHRASE") {
                 if !env_pw.is_empty() {
                     Zeroizing::new(env_pw)
                 } else {
@@ -616,6 +729,12 @@ pub fn execute(cli: Cli) -> Result<i32> {
 
             // Verify passphrase against the vault before caching it
             let _ = load_vault(&vault_path, &passphrase)?;
+            if device_guard
+                .as_ref()
+                .is_some_and(|(_, deadline)| std::time::Instant::now() >= *deadline)
+            {
+                return Err(crate::prompt::timeout());
+            }
             let status = store_passphrase(&vault_path, &passphrase, ttl, allow_file_cache)?;
 
             if as_json {
@@ -717,7 +836,7 @@ pub fn execute(cli: Cli) -> Result<i32> {
                 ));
             }
             let preset_resolved = resolve_preset_arg(preset.as_deref(), &name)?;
-            let passphrase = resolve_passphrase(&vault_path, true)?;
+            let passphrase = resolve_interactive_passphrase(&vault_path, "set", stdin)?;
             let mut vault = load_vault(&vault_path, &passphrase)?;
 
             let entry = if no_secret {
@@ -835,7 +954,7 @@ pub fn execute(cli: Cli) -> Result<i32> {
                 ),
             };
 
-            let passphrase = resolve_passphrase(&vault_path, true)?;
+            let passphrase = resolve_interactive_passphrase(&vault_path, "set-file", false)?;
             let mut vault = load_vault(&vault_path, &passphrase)?;
             let raw = Zeroizing::new(
                 fs::read(&src)
@@ -892,6 +1011,7 @@ pub fn execute(cli: Cli) -> Result<i32> {
             if matches!(target.to_ascii_lowercase().as_str(), "notes" | "note") {
                 return execute_notes_import(
                     &vault_path,
+                    "import notes",
                     clipboard,
                     explicit_clear,
                     no_clear_clipboard,
@@ -903,7 +1023,7 @@ pub fn execute(cli: Cli) -> Result<i32> {
                 );
             }
 
-            let passphrase = resolve_passphrase(&vault_path, true)?;
+            let passphrase = resolve_interactive_passphrase(&vault_path, "import", false)?;
             let mut vault = load_vault(&vault_path, &passphrase)?;
             let report = import_target(&mut vault, &target, file.as_deref())?;
             save_vault(&vault_path, &mut vault, &passphrase)?;
@@ -948,6 +1068,7 @@ pub fn execute(cli: Cli) -> Result<i32> {
             json: as_json,
         } => execute_notes_import(
             &vault_path,
+            "paste",
             clipboard,
             explicit_clear,
             no_clear_clipboard,
@@ -965,8 +1086,11 @@ pub fn execute(cli: Cli) -> Result<i32> {
             query,
             json: as_json,
         } => {
-            let allow_prompt = is_interactive_tty() && !as_json;
-            let passphrase = resolve_passphrase(&vault_path, allow_prompt)?;
+            let passphrase = if as_json {
+                resolve_passphrase(&vault_path, false)?
+            } else {
+                resolve_interactive_passphrase(&vault_path, "list", false)?
+            };
             let vault = load_vault(&vault_path, &passphrase)?;
             let summaries = vault.summaries_filtered(preset.as_deref(), query.as_deref());
 
@@ -1029,8 +1153,11 @@ pub fn execute(cli: Cli) -> Result<i32> {
             json: as_json,
         } => {
             validate_entry_name(&name)?;
-            let allow_prompt = is_interactive_tty() && !as_json;
-            let passphrase = resolve_passphrase(&vault_path, allow_prompt)?;
+            let passphrase = if as_json {
+                resolve_passphrase(&vault_path, false)?
+            } else {
+                resolve_interactive_passphrase(&vault_path, "show", false)?
+            };
             let vault = load_vault(&vault_path, &passphrase)?;
             let entry = vault.entries.get(&name).ok_or_else(|| {
                 AppError::not_found(format!("Entry '{name}' not found in vault"))
@@ -1112,7 +1239,7 @@ pub fn execute(cli: Cli) -> Result<i32> {
         }
 
         Commands::Rm { name, json: as_json } => {
-            let passphrase = resolve_passphrase(&vault_path, true)?;
+            let passphrase = resolve_interactive_passphrase(&vault_path, "rm", false)?;
             let mut vault = load_vault(&vault_path, &passphrase)?;
             if vault.entries.remove(&name).is_none() {
                 return Err(AppError::not_found(format!(
@@ -1154,50 +1281,8 @@ pub fn execute(cli: Cli) -> Result<i32> {
             Ok(0)
         }
 
-        Commands::Run(args) => {
-            if !args.all && args.keys.is_empty() && args.presets.is_empty() {
-                return Err(AppError::invalid_input(
-                    "Specify at least one of -k <NAME>, --preset <PRESET>, or --all",
-                ));
-            }
-            let program = args
-                .command
-                .first()
-                .ok_or_else(|| AppError::invalid_input("Missing command"))?;
-            let mode = PromptMode::resolve(args.non_interactive, args.prompt)?;
-            let vault = load_for_run(
-                &vault_path,
-                mode,
-                program,
-                &args.keys,
-                &args.presets,
-                args.all,
-                false,
-            )?;
-            run_with_redaction(vault, &args.keys, &args.presets, args.all, &args.command)
-        }
-
-        Commands::Exec(args) => {
-            if !args.all && args.keys.is_empty() && args.presets.is_empty() {
-                return Err(AppError::invalid_input(
-                    "Specify at least one of -k <NAME>, --preset <PRESET>, or --all",
-                ));
-            }
-            let program = args
-                .command
-                .first()
-                .ok_or_else(|| AppError::invalid_input("Missing command"))?;
-            let mode = PromptMode::resolve(args.non_interactive, args.prompt)?;
-            let vault = load_for_exec(
-                &vault_path,
-                mode,
-                program,
-                &args.keys,
-                &args.presets,
-                args.all,
-            )?;
-            exec_direct(vault, &args.keys, &args.presets, args.all, &args.command)
-        }
+        Commands::Run(args) => args.execute(&vault_path, false),
+        Commands::Exec(args) => args.execute(&vault_path, true),
 
         Commands::Apply {
             preset,
@@ -1215,7 +1300,7 @@ pub fn execute(cli: Cli) -> Result<i32> {
                 has_env_passphrase,
             )?;
 
-            let passphrase = resolve_passphrase(&vault_path, true)?;
+            let passphrase = resolve_interactive_passphrase(&vault_path, "apply", false)?;
             let vault = load_vault(&vault_path, &passphrase)?;
 
             if auth_mode == ApplyAuthMode::InteractiveTtyRequired {
@@ -1260,7 +1345,15 @@ pub fn execute(cli: Cli) -> Result<i32> {
         }
 
         Commands::Recovery { out, json: as_json } => {
-            let passphrase = resolve_passphrase(&vault_path, true)?;
+            if !recovery_terminal(is_interactive_tty(), io::stdout().is_terminal()) {
+                return Err(AppError::new(
+                    "tty_confirmation_required",
+                    "Recovery requires an interactive terminal on stdin, stdout and stderr.",
+                ));
+            }
+            let passphrase = crate::session::prompt_passphrase(
+                "Master passphrase to export the entire vault and display its recovery code: ",
+            )?;
             let vault = load_vault(&vault_path, &passphrase)?;
             let out_path = match out {
                 Some(p) => expand_tilde_path(&p)?,
@@ -1578,6 +1671,7 @@ fn execute_cloud(vault_path: &Path, action: CloudCommand) -> Result<i32> {
 #[allow(clippy::too_many_arguments)]
 fn execute_notes_import(
     vault_path: &Path,
+    operation: &'static str,
     clipboard: bool,
     explicit_clear_clipboard: bool,
     no_clear_clipboard: bool,
@@ -1651,7 +1745,9 @@ fn execute_notes_import(
         return Ok(0);
     }
 
-    let passphrase = resolve_passphrase(vault_path, true)?;
+    let passphrase = resolve_interactive_passphrase(
+        vault_path, operation, stdin_flag && !clipboard && file_opt.is_none(),
+    )?;
     let mut vault = load_vault(vault_path, &passphrase)?;
     let parsed = parse_notes_text(&raw_text, Some(&vault));
 
@@ -1802,7 +1898,7 @@ fn execute_notes_blind(vault_path: &Path, action: NotesCommand) -> Result<i32> {
                 clipboard,
                 stdin: stdin || implicit_stdin,
             };
-            let report = mask_note_and_create_session(vault_path, &source, true)?;
+            let report = mask_note_and_create_session(vault_path, &source, !implicit_stdin)?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
             } else {

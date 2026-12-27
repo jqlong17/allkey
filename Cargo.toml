@@ -28,20 +28,26 @@ zeroize = { version = "1.8", features = ["derive"] }
 block2 = "0.6"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
-    "std", "NSAlert", "NSApplication", "NSButton", "NSCell", "NSControl", "NSResponder",
-    "NSRunningApplication", "NSSecureTextField", "NSTextField", "NSView", "NSWindow",
+    "std", "objc2-core-foundation", "NSAlert", "NSApplication", "NSBox", "NSButton",
+    "NSCell", "NSColor", "NSControl", "NSFont", "NSFontDescriptor", "NSImage", "NSResponder",
+    "NSRunningApplication", "NSScrollView", "NSSecureTextField", "NSTextField", "NSView", "NSWindow",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
-    "std", "block2", "NSDate", "NSGeometry", "NSRunLoop", "NSString", "NSTimer",
+    "std", "block2", "NSDate", "NSGeometry", "NSLocale", "NSRunLoop", "NSString", "NSTimer",
 ] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+chacha20poly1305 = "0.10"
+rand = "0.8"
 windows-sys = { version = "0.61", features = [
+    "Win32_Networking_WindowsWebServices", "Win32_System_Console", "Win32_System_LibraryLoader",
     "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops",
-    "Win32_UI_Controls", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",
+    "Win32_Globalization", "Win32_Security_Authorization", "Win32_Security_Credentials",
+    "Win32_Security_Cryptography", "Win32_System_Threading",
+    "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",
 ] }
 
 [dev-dependencies]

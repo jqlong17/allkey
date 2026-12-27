@@ -823,20 +823,27 @@ fn test_recovery_backup_and_decrypt_restore() {
         .unwrap();
     assert!(out.status.success());
 
-    // Generate default recovery backup (<vault>.recovery.age)
-    let out = allkey_bin()
-        .env("ALLKEY_HOME", &home)
-        .env("ALLKEY_PASSPHRASE", master_pass)
-        .args(["recovery", "--json"])
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "recovery failed: {}", String::from_utf8_lossy(&out.stderr));
-    let rec_json: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(rec_json["status"], "recovery_created");
-    assert_eq!(rec_json["entries_count"], 2);
-    let rec_code = rec_json["recovery_code"].as_str().unwrap().to_string();
-    let rec_file = Path::new(rec_json["recovery_file"].as_str().unwrap()).to_path_buf();
+    let vault_path = home.join(".allkey/vault.age");
+    let rec_file = allkey::vault::default_recovery_path(&vault_path);
+    let custom_out = tmp.path().join("offsite/backup.recovery.age");
+    for json in [true, false] {
+        let mut command = allkey_bin();
+        command.env("ALLKEY_HOME", &home)
+            .env("ALLKEY_PASSPHRASE", master_pass)
+            .arg("recovery");
+        if json {
+            command.arg("--json").arg("--out").arg(&custom_out);
+        }
+        let out = command.output().unwrap();
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("tty_confirmation_required"));
+        assert!(!rec_file.exists() && !custom_out.exists());
+    }
 
+    // Test the format independently of the mandatory interactive CLI authorization.
+    let original = allkey::vault::load_vault(&vault_path, master_pass).unwrap();
+    let rec_code = allkey::vault::create_recovery_backup(&original, &rec_file).unwrap();
     assert!(rec_code.starts_with("AK-"));
     assert_eq!(rec_code.split('-').count(), 7);
     assert_eq!(rec_file, home.join(".allkey/vault.recovery.age"));
@@ -846,7 +853,7 @@ fn test_recovery_backup_and_decrypt_restore() {
     for entry in fs::read_dir(home.join(".allkey")).unwrap().flatten() {
         let bytes = fs::read(entry.path()).unwrap();
         let lossy = String::from_utf8_lossy(&bytes);
-        assert!(!lossy.contains(&rec_code), "recovery code must never be stored on disk!");
+        assert!(!lossy.contains(rec_code.as_str()), "recovery code must never be stored on disk!");
     }
 
     // Master passphrase must NOT decrypt the recovery file; recovery code MUST decrypt all entries
@@ -865,7 +872,7 @@ fn test_recovery_backup_and_decrypt_restore() {
     // Verify `allkey --vault <recovery_file> list --json` works directly with recovery code
     let out = allkey_bin()
         .env("ALLKEY_HOME", &home)
-        .env("ALLKEY_PASSPHRASE", &rec_code)
+        .env("ALLKEY_PASSPHRASE", rec_code.as_str())
         .args(["--vault", rec_file.to_str().unwrap(), "list", "--json"])
         .output()
         .unwrap();
@@ -873,15 +880,7 @@ fn test_recovery_backup_and_decrypt_restore() {
     let list_json: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(list_json["count"], 2);
 
-    // Custom --out path also works
-    let custom_out = tmp.path().join("offsite/backup.recovery.age");
-    let out = allkey_bin()
-        .env("ALLKEY_HOME", &home)
-        .env("ALLKEY_PASSPHRASE", master_pass)
-        .args(["recovery", "--out", custom_out.to_str().unwrap(), "--json"])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
+    let _code = allkey::vault::create_recovery_backup(&original, &custom_out).unwrap();
     assert!(custom_out.is_file());
 }
 
@@ -949,136 +948,6 @@ fn test_init_auto_unlock_and_no_unlock() {
     .unwrap();
     // Since ALLKEY_PASSPHRASE isn't set in this test process and no session exists for home_no, it must report locked
     assert_eq!(resp["result"]["isError"], true);
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn test_linux_keyctl_zero_disk_keyring_flow() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let tmp = TempDir::new().expect("tempdir");
-    let home = tmp.path().join("home");
-    let fake_bin = tmp.path().join("fake_bin");
-    let state_dir = tmp.path().join("keyctl_state");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&fake_bin).unwrap();
-    fs::create_dir_all(&state_dir).unwrap();
-
-    // Mock secret-tool that always fails so Linux falls through to `keyctl`
-    let fake_secret_tool = fake_bin.join("secret-tool");
-    fs::write(&fake_secret_tool, "#!/bin/sh\nexit 1\n").unwrap();
-    fs::set_permissions(&fake_secret_tool, fs::Permissions::from_mode(0o755)).unwrap();
-
-    // Mock keyctl implementing padd, timeout, search, pipe, revoke, unlink
-    let fake_keyctl = fake_bin.join("keyctl");
-    let script = format!(
-        r#"#!/bin/sh
-STATE="{state}"
-cmd="$1"
-case "$cmd" in
-  padd)
-    # keyctl padd user <desc> @u
-    desc="$3"
-    printf '%s' "$desc" > "$STATE/desc"
-    cat > "$STATE/payload"
-    echo "987654321"
-    exit 0
-    ;;
-  timeout)
-    # keyctl timeout <id> <ttl>
-    echo "$2:$3" > "$STATE/timeout"
-    exit 0
-    ;;
-  search)
-    # keyctl search @u user <desc>
-    desc="$4"
-    if [ -f "$STATE/desc" ] && [ "$(cat "$STATE/desc")" = "$desc" ]; then
-      echo "987654321"
-      exit 0
-    fi
-    exit 1
-    ;;
-  pipe)
-    if [ "$2" = "987654321" ] && [ -f "$STATE/payload" ]; then
-      cat "$STATE/payload"
-      exit 0
-    fi
-    exit 1
-    ;;
-  revoke|unlink)
-    rm -f "$STATE/desc" "$STATE/payload" "$STATE/timeout"
-    exit 0
-    ;;
-  *)
-    exit 1
-    ;;
-esac
-"#,
-        state = state_dir.display()
-    );
-    fs::write(&fake_keyctl, script).unwrap();
-    fs::set_permissions(&fake_keyctl, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let orig_path = std::env::var("PATH").unwrap_or_default();
-    let test_path = format!("{}:{orig_path}", fake_bin.display());
-    let pass = "keyctl-zero-disk-passphrase-2026";
-
-    // Plant legacy session file to confirm auto-unlock scrubs it
-    let cache_dir = home.join(".cache/allkey");
-    fs::create_dir_all(&cache_dir).unwrap();
-    let legacy = cache_dir.join("session-legacy999.json");
-    fs::write(&legacy, r#"{"payload":"b2xk","expires_at":"2099-01-01T00:00:00Z"}"#).unwrap();
-
-    // 1. `allkey init --ttl 7200 --json` auto-unlocks via `linux-keyctl` with ZERO disk session file!
-    let out = allkey_bin()
-        .env("ALLKEY_HOME", &home)
-        .env("ALLKEY_PASSPHRASE", pass)
-        .env_remove("ALLKEY_DISABLE_KEYRING")
-        .env("PATH", &test_path)
-        .args(["init", "--ttl", "7200", "--json"])
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "init with keyctl failed: {}", String::from_utf8_lossy(&out.stderr));
-    let init_json: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(init_json["unlocked"], true);
-    assert_eq!(init_json["backend"], "linux-keyctl");
-    assert!(!legacy.exists(), "legacy session file must be purged");
-
-    // Verify zero session-*.json files on disk
-    let session_files: Vec<_> = fs::read_dir(&cache_dir)
-        .unwrap()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with("session-"))
-        .collect();
-    assert!(session_files.is_empty(), "keyctl mode must write ZERO session files to disk");
-
-    // Verify timeout was set on kernel key ID
-    assert_eq!(fs::read_to_string(state_dir.join("timeout")).unwrap().trim(), "987654321:7200");
-
-    // 2. Subsequent `list --json` works WITHOUT ALLKEY_PASSPHRASE by reading from keyctl pipe
-    let out = allkey_bin()
-        .env("ALLKEY_HOME", &home)
-        .env_remove("ALLKEY_PASSPHRASE")
-        .env_remove("ALLKEY_DISABLE_KEYRING")
-        .env("PATH", &test_path)
-        .args(["list", "--json"])
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "list via keyctl failed: {}", String::from_utf8_lossy(&out.stderr));
-
-    // 3. `lock --json` revokes & unlinks the keyctl key
-    let out = allkey_bin()
-        .env("ALLKEY_HOME", &home)
-        .env_remove("ALLKEY_PASSPHRASE")
-        .env_remove("ALLKEY_DISABLE_KEYRING")
-        .env("PATH", &test_path)
-        .args(["lock", "--json"])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let lock_json: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(lock_json["cleared_backend"].as_str().unwrap().contains("linux-keyctl"));
-    assert!(!state_dir.join("payload").exists());
 }
 
 #[test]
@@ -2257,4 +2126,81 @@ fn test_v040_notes_mask_stdin_and_mapping_file() {
     let vault = decrypt_vault(&fs::read(home.join(".allkey/vault.age")).unwrap(), pass).unwrap();
     assert_eq!(vault.entries["HF_TOKEN"].value.as_deref(), Some(k_hf.as_str()));
     assert_eq!(vault.entries["HF_TOKEN"].preset.as_deref(), Some("pkg"));
+}
+
+#[test]
+fn test_custom_vault_init_and_write_never_touch_config_or_cloud_sync() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cloud_dir = tmp.path().join("cloud");
+    let custom_vault = tmp.path().join("custom/vault.age");
+    fs::create_dir_all(&home).unwrap();
+    let pass = "custom-vault-isolation-pass";
+
+    let out = allkey_bin()
+        .env("ALLKEY_HOME", &home)
+        .env("ALLKEY_PASSPHRASE", pass)
+        .env("ALLKEY_DISABLE_KEYRING", "1")
+        .args(["init", "--no-unlock", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let out = allkey_bin()
+        .env("ALLKEY_HOME", &home)
+        .args(["cloud", "dir", cloud_dir.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let config_path = home.join(".allkey/config.json");
+    let config_before = fs::read(&config_path).unwrap();
+    let synced_before = fs::read(cloud_dir.join("vault.age")).unwrap();
+
+    // Initializing a custom vault must neither change the configured default vault nor push to cloud.
+    let out = allkey_bin()
+        .env("ALLKEY_HOME", &home)
+        .env("ALLKEY_PASSPHRASE", pass)
+        .env("ALLKEY_DISABLE_KEYRING", "1")
+        .args([
+            "init",
+            "--vault",
+            custom_vault.to_str().unwrap(),
+            "--no-unlock",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(custom_vault.is_file());
+    assert_eq!(fs::read(&config_path).unwrap(), config_before);
+    assert_eq!(fs::read(cloud_dir.join("vault.age")).unwrap(), synced_before);
+
+    // Writes through --vault must not auto-sync the configured cloud vault either.
+    let mut child = allkey_bin()
+        .env("ALLKEY_HOME", &home)
+        .env("ALLKEY_PASSPHRASE", pass)
+        .args([
+            "--vault",
+            custom_vault.to_str().unwrap(),
+            "set",
+            "CUSTOM_ONLY",
+            "--stdin",
+            "--json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"FAKE_CUSTOM_VALUE")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(j.get("cloud_sync").is_none(), "custom vault must not auto-sync: {j}");
+    assert_eq!(fs::read(cloud_dir.join("vault.age")).unwrap(), synced_before);
+    assert_eq!(fs::read(&config_path).unwrap(), config_before);
 }
