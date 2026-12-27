@@ -95,13 +95,17 @@ pub fn handle_mcp_request(raw_json: &str, vault_path: &Path) -> Option<Value> {
                 "tools": [
                     {
                         "name": "allkey_list",
-                        "description": "List vault entry metadata (name, kind, preset, note, updated_at). Never returns secret values or file contents.",
+                        "description": "List vault entry metadata (name, kind, has_secret, preset, account, url, note, updated_at). Never returns secret values or file contents.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "preset": {
                                     "type": "string",
                                     "description": "Optional preset filter (proxy, vpn, ssh, ai, github, cloudflare, email, pkg, apple-dev)"
+                                },
+                                "query": {
+                                    "type": "string",
+                                    "description": "Optional case-insensitive substring filter across name, preset, account, url, and note"
                                 }
                             },
                             "additionalProperties": false
@@ -254,10 +258,11 @@ fn dispatch_tool_call(id: Value, tool_name: &str, args: &Value, vault_path: &Pat
         },
         "allkey_list" => {
             let preset_filter = args.get("preset").and_then(|v| v.as_str());
+            let query_filter = args.get("query").and_then(|v| v.as_str());
             match resolve_passphrase(vault_path, false) {
                 Ok(pass) => match load_vault(vault_path, &pass) {
                     Ok(vault) => {
-                        let summaries = vault.summaries(preset_filter);
+                        let summaries = vault.summaries_filtered(preset_filter, query_filter);
                         let payload = json!({
                             "vault": vault_path.display().to_string(),
                             "count": summaries.len(),

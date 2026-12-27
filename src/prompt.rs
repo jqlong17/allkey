@@ -1,4 +1,5 @@
-//! Only `run` may opt into desktop prompts. Piped input always belongs to the child.
+//! Only `run` and `exec` may opt into desktop prompts. Piped input always belongs to the child.
+use crate::access::{is_remote_ssh_session, is_strict_interactive_tty};
 use crate::apply::is_interactive_tty;
 use crate::error::{AppError, Result};
 use crate::paths::{cache_dir, ensure_dir_secure, load_config};
@@ -83,6 +84,100 @@ fn unavailable() -> AppError {
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecAuthPlan {
+    /// Real 3-stream interactive TTY or explicit `ALLKEY_PASSPHRASE`:
+    /// may follow standard `load_for_run` (including reusing unlocked session cache).
+    Standard,
+    /// Non-TTY without `ALLKEY_PASSPHRASE` with explicit `--prompt gui`:
+    /// MUST NOT reuse unlocked session cache; forces fresh local desktop approval dialog.
+    ForceLocalGuiPrompt,
+}
+
+/// Pure authorization policy for `allkey exec` (unredacted direct execution).
+///
+/// Security invariant (blocks H-1 privilege escalation from AI agents under an unlocked session):
+/// - In a real 3-stream TTY (`strict_tty`) or controlled CI/automation (`has_env_passphrase`),
+///   normal credential resolution applies.
+/// - In any non-TTY piped environment without `ALLKEY_PASSPHRASE`, cached unlock sessions are
+///   NEVER reused for unredacted `exec`. Only explicit `--prompt gui` is allowed to request a
+///   fresh interactive local desktop dialog; all other modes (`tty`, `auto`, `never`) fail closed
+///   with `tty_required`.
+pub fn verify_exec_authorization(
+    mode: PromptMode,
+    strict_tty: bool,
+    has_env_passphrase: bool,
+) -> Result<ExecAuthPlan> {
+    if strict_tty || has_env_passphrase {
+        return Ok(ExecAuthPlan::Standard);
+    }
+    if mode == PromptMode::Gui {
+        return Ok(ExecAuthPlan::ForceLocalGuiPrompt);
+    }
+    Err(AppError::new(
+        "tty_required",
+        "Refusing `allkey exec` in a non-interactive/piped environment without explicit authorization: \
+         unlocked session caches cannot be reused for unredacted execution. \
+         AI agents must use `allkey run` (with real-time output redaction). \
+         For trusted human-launched non-TTY services, run from a real interactive terminal, \
+         set `ALLKEY_PASSPHRASE` explicitly, or pass `--prompt gui` on a local desktop for interactive approval.",
+    ))
+}
+
+pub(crate) fn load_for_exec(
+    path: &Path,
+    mode: PromptMode,
+    program: &str,
+    keys: &[String],
+    presets: &[String],
+    all: bool,
+) -> Result<VaultData> {
+    let strict_tty = is_strict_interactive_tty();
+    let has_env_passphrase = std::env::var("ALLKEY_PASSPHRASE")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+
+    match verify_exec_authorization(mode, strict_tty, has_env_passphrase)? {
+        ExecAuthPlan::Standard => load_for_run(path, mode, program, keys, presets, all, true),
+        ExecAuthPlan::ForceLocalGuiPrompt => {
+            // Strictly skip cached sessions (`available_passphrase` / `load_cached_passphrase`).
+            // Also enforce SSH / CI blocks just like `PromptMode::Gui`.
+            let remote = is_remote_ssh_session();
+            let ci = std::env::var_os("CI").is_some();
+            if PromptMode::Gui.route(false, remote, ci) != PromptMode::Gui {
+                return Err(vault_locked());
+            }
+            if !path.is_file() {
+                return Err(AppError::not_found(
+                    "Vault not found. Run `allkey init` first.",
+                ));
+            }
+            let description = request_description(program, keys, presets, all, true);
+            let dir = cache_dir()?;
+            ensure_dir_secure(&dir)?;
+            let lock_path = dir.join(format!("prompt-{}.lock", vault_account_id(path)));
+            let deadline = Instant::now() + TIMEOUT;
+            let (_lock, waited) = lock_prompt(&lock_path, deadline)?;
+            // Never ride another request's unlock for unredacted non-TTY exec.
+            if waited {
+                return Err(vault_locked());
+            }
+            let answer = desktop::ask(&description, deadline)?;
+            if Instant::now() >= deadline {
+                return Err(timeout());
+            }
+            if answer.password.is_empty() {
+                return Err(AppError::invalid_input("Passphrase cannot be empty"));
+            }
+            let vault = load_vault(path, &answer.password)?;
+            if answer.remember {
+                store_passphrase(path, &answer.password, DEFAULT_TTL_SECS, false)?;
+            }
+            Ok(vault)
+        }
+    }
+}
+
 pub(crate) fn load_for_run(
     path: &Path,
     mode: PromptMode,
@@ -90,6 +185,7 @@ pub(crate) fn load_for_run(
     keys: &[String],
     presets: &[String],
     all: bool,
+    unredacted: bool,
 ) -> Result<VaultData> {
     if let Some(password) = available_passphrase(path)? {
         return load_vault(path, &password);
@@ -111,7 +207,7 @@ pub(crate) fn load_for_run(
                     "Vault not found. Run `allkey init` first.",
                 ));
             }
-            let description = request_description(program, keys, presets, all);
+            let description = request_description(program, keys, presets, all, unredacted);
             let dir = cache_dir()?;
             ensure_dir_secure(&dir)?;
             let lock_path = dir.join(format!("prompt-{}.lock", vault_account_id(path)));
@@ -169,7 +265,13 @@ fn lock_prompt(path: &Path, deadline: Instant) -> Result<(File, bool)> {
     }
 }
 
-fn request_description(program: &str, keys: &[String], presets: &[String], all: bool) -> String {
+fn request_description(
+    program: &str,
+    keys: &[String],
+    presets: &[String],
+    all: bool,
+    unredacted: bool,
+) -> String {
     // Keep untrusted labels out of markup, control sequences and pinentry commands.
     fn label(text: &str) -> String {
         let mut safe: String = text
@@ -192,7 +294,11 @@ fn request_description(program: &str, keys: &[String], presets: &[String], all: 
         .file_name()
         .and_then(|p| p.to_str())
         .unwrap_or("?");
-    let mut description = format!("Program: {}\n", label(name));
+    let mut description = if unredacted {
+        format!("Program: {} (unredacted exec)\n", label(name))
+    } else {
+        format!("Program: {}\n", label(name))
+    };
     if all {
         description.push_str("Requests ALL key-value secrets");
     } else {
@@ -251,18 +357,54 @@ mod tests {
     }
 
     #[test]
+    fn exec_authorization_truth_table_blocks_non_tty_session_reuse() {
+        for mode in [Auto, Gui, Tty, Never] {
+            for strict_tty in [true, false] {
+                for has_env in [true, false] {
+                    let res = verify_exec_authorization(mode, strict_tty, has_env);
+                    if strict_tty || has_env {
+                        assert_eq!(
+                            res.unwrap(),
+                            ExecAuthPlan::Standard,
+                            "expected Standard for mode={mode:?}, strict_tty={strict_tty}, has_env={has_env}"
+                        );
+                    } else if mode == Gui {
+                        assert_eq!(
+                            res.unwrap(),
+                            ExecAuthPlan::ForceLocalGuiPrompt,
+                            "expected ForceLocalGuiPrompt for non-TTY Gui without env"
+                        );
+                    } else {
+                        let err = res.unwrap_err();
+                        assert_eq!(
+                            err.code, "tty_required",
+                            "expected tty_required for mode={mode:?}, strict_tty={strict_tty}, has_env={has_env}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn description_excludes_paths_and_escapes_untrusted_labels() {
         let text = request_description(
             "/private/example/tool",
             &["API_KEY".into()],
             &["ai\nGETPIN%0a".into()],
             false,
+            false,
         );
         assert_eq!(
             text,
             "Program: tool\nRequests: API_KEY, preset ai?GETPIN?0a"
         );
-        assert!(request_description("tool", &[], &[], true).contains("ALL key-value secrets"));
+        assert!(request_description("tool", &[], &[], true, false).contains("ALL key-value secrets"));
+        let exec_text = request_description("/usr/bin/ssh", &["SSH_TOKEN".into()], &[], false, true);
+        assert_eq!(
+            exec_text,
+            "Program: ssh (unredacted exec)\nRequests: SSH_TOKEN"
+        );
     }
 
     #[test]

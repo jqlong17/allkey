@@ -449,7 +449,7 @@ pub fn format_macos_keychain_store_cmd(account: &str, passphrase: &str) -> Zeroi
     let hex_pw = Zeroizing::new(hex::encode(passphrase.as_bytes()));
     Zeroizing::new(format!(
         "add-generic-password -U -s allkey-vault -a \"{account}\" -X {}\n",
-        &*hex_pw
+        *hex_pw
     ))
 }
 
