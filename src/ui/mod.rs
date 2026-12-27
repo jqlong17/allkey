@@ -9,8 +9,9 @@ use crate::error::{AppError, Result};
 use crate::session::available_passphrase;
 use crate::ui::api::{dispatch_request, SpawnClearFn, UiState};
 use crate::ui::http::{
-    read_http_request_from_stream, validate_request_security, write_503_and_close,
-    ConnectionGuard, HttpResponse, MAX_CONCURRENT_CONNECTIONS, READ_TIMEOUT, WRITE_TIMEOUT,
+    finish_and_close, read_http_request_from_stream, validate_request_security,
+    write_503_and_close, ConnectionGuard, HttpResponse, MAX_CONCURRENT_CONNECTIONS, READ_TIMEOUT,
+    WRITE_TIMEOUT,
 };
 use crate::vault::load_vault;
 use std::io::{self, ErrorKind, Write};
@@ -400,11 +401,11 @@ fn run_accept_loop(
         }
 
         match listener.accept() {
-            Ok((mut stream, _addr)) => {
+            Ok((stream, _addr)) => {
                 let Some(guard) =
                     ConnectionGuard::try_acquire(&active_conns, MAX_CONCURRENT_CONNECTIONS)
                 else {
-                    write_503_and_close(&mut stream);
+                    write_503_and_close(stream);
                     continue;
                 };
 
@@ -437,8 +438,7 @@ fn handle_connection(mut stream: TcpStream, port: u16, read_timeout: Duration, s
             "service_unavailable",
             "Local UI session is shutting down.",
         );
-        let _ = resp.write_to(&mut stream);
-        let _ = stream.shutdown(Shutdown::Both);
+        finish_and_close(stream, &resp);
         return;
     }
 
@@ -474,8 +474,7 @@ fn handle_connection(mut stream: TcpStream, port: u16, read_timeout: Duration, s
         }
     };
 
-    let _ = response.write_to(&mut stream);
-    let _ = stream.shutdown(Shutdown::Both);
+    finish_and_close(stream, &response);
 }
 
 /// Production CLI entrypoint for `allkey ui [--no-open] [--idle-timeout <SECS>]`.

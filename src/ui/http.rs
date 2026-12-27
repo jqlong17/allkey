@@ -283,16 +283,41 @@ impl HttpResponse {
     }
 }
 
-pub fn write_503_and_close(stream: &mut TcpStream) {
+pub fn finish_and_close(mut stream: TcpStream, resp: &HttpResponse) {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+    let _ = resp.write_to(&mut stream);
+    // Half-close write side (TCP FIN) first so peers cleanly receive the full HTTP response.
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    // Briefly drain unread client bytes (bounded to 50ms / 64 KiB) to prevent Windows Winsock
+    // from emitting a TCP RST on `closesocket()` that wipes early 413/431/408/503 responses.
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let mut drain = [0u8; 4096];
+    let mut drained = 0usize;
+    let drain_deadline = Instant::now() + Duration::from_millis(50);
+    while drained < MAX_BODY_BYTES {
+        let remaining = drain_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))));
+        match stream.read(&mut drain) {
+            Ok(0) => break,
+            Ok(n) => drained += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+}
+
+pub fn write_503_and_close(stream: TcpStream) {
     let resp = HttpResponse::error(
         503,
         "service_unavailable",
         "Too many concurrent local UI connections.",
     );
-    let _ = resp.write_to(stream);
-    let _ = stream.shutdown(std::net::Shutdown::Both);
+    finish_and_close(stream, &resp);
 }
 
 fn status_reason(status: u16) -> &'static str {
@@ -508,7 +533,7 @@ pub fn read_http_request_from_stream(
                 "Timed out reading HTTP request headers.",
             ));
         }
-        let _ = stream.set_read_timeout(Some(remaining));
+        let _ = stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))));
 
         let max_read = (MAX_HEADER_BYTES + 4 - buf.len()).min(chunk.len());
         match stream.read(&mut chunk[..max_read]) {
@@ -566,7 +591,7 @@ pub fn read_http_request_from_stream(
                 "Timed out reading HTTP request body.",
             ));
         }
-        let _ = stream.set_read_timeout(Some(remaining));
+        let _ = stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))));
 
         let to_read = (expected_len - body.len()).min(chunk.len());
         match stream.read(&mut chunk[..to_read]) {

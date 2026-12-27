@@ -174,15 +174,45 @@ impl RawHttpResponse {
     }
 }
 
+fn read_response_bytes(stream: &mut TcpStream) -> Vec<u8> {
+    let mut resp_bytes = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => resp_bytes.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) && !resp_bytes.is_empty() =>
+            {
+                break;
+            }
+            Err(e) => panic!("Failed reading HTTP response ({} bytes read): {e}", resp_bytes.len()),
+        }
+    }
+    resp_bytes
+}
+
 fn send_raw_http(port: u16, raw: &[u8]) -> RawHttpResponse {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
-    stream.write_all(raw).unwrap();
-    stream.flush().unwrap();
+    if let Err(e) = stream.write_all(raw) {
+        if !matches!(
+            e.kind(),
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionAborted
+        ) {
+            panic!("Failed writing HTTP request: {e}");
+        }
+    }
+    let _ = stream.flush();
 
-    let mut resp_bytes = Vec::new();
-    stream.read_to_end(&mut resp_bytes).unwrap();
+    let resp_bytes = read_response_bytes(&mut stream);
     let resp_str = String::from_utf8(resp_bytes).unwrap();
     let (head, body) = resp_str
         .split_once("\r\n\r\n")
@@ -996,23 +1026,49 @@ fn test_ui_slowloris_enforces_total_read_deadline() {
     let harness = setup_harness_with_timeout(60, Some(Duration::from_millis(600)));
     let port = harness.handle.port();
 
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-    stream.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
+    let mut writer = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    writer.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
+    let mut reader = writer.try_clone().unwrap();
+    reader.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_reader = Arc::clone(&done);
+    let reader_handle = std::thread::spawn(move || {
+        let mut resp_bytes = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    resp_bytes.extend_from_slice(&chunk[..n]);
+                    if resp_bytes.windows(19).any(|w| w == b"408 Request Timeout") {
+                        done_reader.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        done_reader.store(true, std::sync::atomic::Ordering::SeqCst);
+        resp_bytes
+    });
 
     // Drip 1 byte every 120ms across the 600ms total deadline (would never expire a per-read idle timeout)
     let partial = b"GET / HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nX-Slow: ";
     let started = Instant::now();
     for &byte in partial.iter().take(12) {
-        if stream.write_all(&[byte]).is_err() {
+        if done.load(std::sync::atomic::Ordering::SeqCst) {
             break;
         }
-        let _ = stream.flush();
+        if writer.write_all(&[byte]).is_err() {
+            break;
+        }
+        let _ = writer.flush();
         std::thread::sleep(Duration::from_millis(120));
     }
+    let _ = writer.shutdown(std::net::Shutdown::Write);
 
-    let mut resp_bytes = Vec::new();
-    let _ = stream.read_to_end(&mut resp_bytes);
+    let resp_bytes = reader_handle.join().unwrap();
     let elapsed = started.elapsed();
     let resp_str = String::from_utf8_lossy(&resp_bytes);
     assert!(
