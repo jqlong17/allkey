@@ -1,12 +1,13 @@
+use crate::clipboard::{ClipboardBackend, SystemClipboard};
 use crate::cloud::{maybe_auto_sync, AutoSyncOutcome};
 use crate::error::{AppError, Result};
-use crate::notes::{read_clipboard_text, read_notes_from_file, read_notes_from_stdin};
+use crate::notes::{read_clipboard_text_with, read_notes_from_file, read_notes_from_stdin};
 use crate::paths::{atomic_write_secure, cache_dir, ensure_dir_secure, expand_tilde_path};
 use crate::presets::{find_preset, infer_preset_for_key};
 use crate::session::resolve_passphrase;
 use crate::vault::{
-    decrypt_bytes_age, encrypt_bytes_age, load_vault, save_vault, validate_entry_name,
-    EntrySummary, VaultEntry,
+    decrypt_bytes_age, encrypt_bytes_age, is_forbidden_metadata_char, load_vault, save_vault,
+    validate_entry_name, EntrySummary, VaultEntry, MAX_METADATA_FIELD_CHARS,
 };
 use age::secrecy::ExposeSecret;
 use chrono::{DateTime, Duration, Utc};
@@ -235,10 +236,10 @@ pub fn html_to_plaintext(html: &str) -> String {
                         out.push('\n');
                     }
                     "div" | "p" | "li" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
-                    | "blockquote" | "pre" | "hr" => {
-                        if !out.is_empty() && !out.ends_with('\n') {
-                            out.push('\n');
-                        }
+                    | "blockquote" | "pre" | "hr"
+                        if !out.is_empty() && !out.ends_with('\n') =>
+                    {
+                        out.push('\n');
                     }
                     _ => {}
                 }
@@ -1149,7 +1150,10 @@ pub fn list_notes(folder: Option<&str>, dir: Option<&Path>) -> Result<Vec<NoteLi
     Ok(items)
 }
 
-fn load_note_for_mask(source: &NoteMaskSource) -> Result<LoadedNote> {
+fn load_note_for_mask(
+    source: &NoteMaskSource,
+    clipboard: &dyn ClipboardBackend,
+) -> Result<LoadedNote> {
     if let Some(file_path) = source.file.as_deref() {
         let expanded = expand_tilde_path(file_path)?;
         if !expanded.is_file() {
@@ -1172,7 +1176,7 @@ fn load_note_for_mask(source: &NoteMaskSource) -> Result<LoadedNote> {
     }
 
     if source.clipboard {
-        let raw = read_clipboard_text()?;
+        let raw = read_clipboard_text_with(clipboard)?;
         return Ok(LoadedNote {
             source: "clipboard".to_string(),
             note_id: None,
@@ -1353,11 +1357,20 @@ pub fn mask_note_and_create_session(
     source: &NoteMaskSource,
     allow_prompt: bool,
 ) -> Result<NoteMaskReport> {
+    mask_note_and_create_session_with(vault_path, source, allow_prompt, &SystemClipboard)
+}
+
+pub fn mask_note_and_create_session_with(
+    vault_path: &Path,
+    source: &NoteMaskSource,
+    allow_prompt: bool,
+    clipboard: &dyn ClipboardBackend,
+) -> Result<NoteMaskReport> {
     cleanup_expired_mask_sessions();
 
     // Ensure we have the unlocked passphrase before touching disk.
     let passphrase = resolve_passphrase(vault_path, allow_prompt)?;
-    let loaded = load_note_for_mask(source)?;
+    let loaded = load_note_for_mask(source, clipboard)?;
     let plain = Zeroizing::new(normalize_note_content(&loaded.content));
     let masked = mask_note_text(&plain);
 
@@ -1515,11 +1528,17 @@ pub fn commit_note_session(
 
         let preset_resolved = resolve_commit_preset(item.preset.as_deref(), name)?;
         let sanitized_note = item.note.as_deref().and_then(|n| {
-            let cleaned = n.replace(real_secret, "").trim().to_string();
-            if cleaned.is_empty() {
+            let cleaned: String = n
+                .replace(real_secret, "")
+                .chars()
+                .filter(|c| !is_forbidden_metadata_char(*c))
+                .take(MAX_METADATA_FIELD_CHARS)
+                .collect();
+            let trimmed = cleaned.trim();
+            if trimmed.is_empty() {
                 None
             } else {
-                Some(cleaned)
+                Some(trimmed.to_string())
             }
         });
 

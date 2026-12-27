@@ -1,5 +1,7 @@
+pub mod access;
 pub mod apply;
 pub mod cli;
+pub mod clipboard;
 pub mod cloud;
 pub mod error;
 pub mod import;

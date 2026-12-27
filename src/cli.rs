@@ -1,7 +1,9 @@
+use crate::access::{execute_copy, execute_reveal, DEFAULT_CLIPBOARD_TTL_SECS};
 use crate::apply::{
     apply_presets, confirm_apply_interactive, is_interactive_tty, verify_apply_authorization,
     ApplyAuthMode,
 };
+use crate::clipboard::run_clipboard_clear_worker;
 use crate::cloud::{
     cloud_off, cloud_pull, cloud_push, cloud_status, maybe_auto_sync, setup_dir, setup_github,
     setup_icloud, setup_webdav, AutoSyncOutcome, CloudActionReport,
@@ -22,8 +24,8 @@ use crate::paths::{
     expand_tilde_path, load_config, resolve_vault_path, save_config, AllkeyConfig,
 };
 use crate::presets::{find_preset, infer_preset_for_key, PRESETS};
-use crate::prompt::{load_for_run, PromptMode};
-use crate::run::run_with_redaction;
+use crate::prompt::{load_for_exec, load_for_run, PromptMode};
+use crate::run::{exec_direct, run_with_redaction};
 use crate::scan::scan_local_credentials;
 use crate::session::{
     clear_passphrase, prompt_new_passphrase, resolve_passphrase, store_passphrase,
@@ -32,10 +34,11 @@ use crate::session::{
 use crate::sync::{sync_dir, sync_git, sync_ssh};
 use crate::update::{run_update, UpdateMethod, UpdateOptions};
 use crate::vault::{
-    create_recovery_backup, default_recovery_path, load_vault, save_vault, validate_entry_name,
+    create_recovery_backup, default_recovery_path, load_vault, sanitize_terminal_display,
+    save_vault, validate_entry_name, validate_metadata_field, validate_url_field, EntryKind,
     VaultData, VaultEntry,
 };
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use serde_json::json;
 use std::fs;
 use std::io::{self, IsTerminal, Read};
@@ -56,6 +59,29 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub command: Commands,
+}
+
+/// Shared arguments for `allkey run` (redacted) and `allkey exec` (direct unredacted).
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// Locked vault prompt (default: tty). Auto uses a local desktop when stdin or stderr is piped
+    #[arg(long, value_enum)]
+    pub prompt: Option<PromptMode>,
+    /// Never prompt for the master passphrase, even when stdin and stderr are terminals
+    #[arg(long)]
+    pub non_interactive: bool,
+    /// Specific secret key name(s) to inject (repeatable)
+    #[arg(short = 'k', long = "key")]
+    pub keys: Vec<String>,
+    /// Inject all KV secrets belonging to preset(s) (repeatable)
+    #[arg(long = "preset")]
+    pub presets: Vec<String>,
+    /// Inject all KV secrets in the vault
+    #[arg(long)]
+    pub all: bool,
+    /// Command and arguments after `--`
+    #[arg(last = true, required = true)]
+    pub command: Vec<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -102,19 +128,28 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Store a key-value secret securely (hidden prompt or --stdin; CLI plaintext args are forbidden)
+    /// Store a key-value secret or non-sensitive metadata entry (hidden prompt, --stdin, or --no-secret; CLI plaintext secret args are forbidden)
     Set {
-        /// Secret entry name (e.g. OPENAI_API_KEY, GITHUB_TOKEN)
+        /// Secret or metadata entry name (e.g. OPENAI_API_KEY, GITHUB_TOKEN, APPLE_ID_MAIN)
         name: String,
+        /// Optional non-secret account / username / email metadata
+        #[arg(long)]
+        account: Option<String>,
+        /// Optional non-secret login or service URL metadata (embedded passwords are rejected)
+        #[arg(long)]
+        url: Option<String>,
         /// Optional description / usage note
         #[arg(long)]
         note: Option<String>,
-        /// Preset category (proxy, vpn, ssh, ai, github, cloudflare, email, pkg, apple-dev)
+        /// Preset category (proxy, vpn, ssh, ai, github, cloudflare, email, pkg, apple-dev, custom)
         #[arg(long)]
         preset: Option<String>,
         /// Read secret value from stdin instead of interactive hidden prompt
-        #[arg(long)]
+        #[arg(long, conflicts_with = "no_secret")]
         stdin: bool,
+        /// Store non-sensitive metadata only (no secret value; requires --account, --url, or --note)
+        #[arg(long, conflicts_with = "stdin")]
+        no_secret: bool,
         /// Output structured JSON
         #[arg(long)]
         json: bool,
@@ -208,6 +243,17 @@ pub enum Commands {
         /// Filter by preset name
         #[arg(long)]
         preset: Option<String>,
+        /// Case-insensitive substring filter across name, preset, account, url, and note
+        #[arg(short = 'q', long = "query")]
+        query: Option<String>,
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// AI-safe metadata view for a single vault entry (zero plaintext)
+    Show {
+        /// Entry name to inspect
+        name: String,
         /// Output structured JSON
         #[arg(long)]
         json: bool,
@@ -226,26 +272,29 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Human-only: copy a KV secret to OS clipboard with automatic TTL clearing (strict 3-stream TTY + forced re-auth)
+    Copy {
+        /// KV secret entry name to copy
+        name: String,
+        /// Auto-clear clipboard after N seconds if unchanged (1..=300, default: 30)
+        #[arg(long, default_value_t = DEFAULT_CLIPBOARD_TTL_SECS)]
+        ttl: u64,
+    },
+    /// Human-only: display a KV secret once on your local terminal (strict 3-stream TTY + forced re-auth)
+    Reveal {
+        /// KV secret entry name to reveal
+        name: String,
+    },
     /// AI-blind execution: inject decrypted secrets into child env & redact stdout/stderr in real time
-    Run {
-        /// Locked vault prompt (default: tty). Auto uses a local desktop when stdin or stderr is piped
-        #[arg(long, value_enum)]
-        prompt: Option<PromptMode>,
-        /// Never prompt for the master passphrase, even when stdin and stderr are terminals
+    Run(RunArgs),
+    /// Direct unredacted process execution (Unix exec / Windows direct child) for trusted human interactive tools & long-running daemons (NEVER for AI agents; non-TTY calls require ALLKEY_PASSPHRASE or explicit `--prompt gui` approval)
+    Exec(RunArgs),
+    /// Internal detached clipboard auto-clear timer worker
+    #[command(hide = true, name = "__clipboard-clear")]
+    ClipboardClear {
+        /// Seconds to wait before verifying and clearing clipboard (1..=300)
         #[arg(long)]
-        non_interactive: bool,
-        /// Specific secret key name(s) to inject (repeatable)
-        #[arg(short = 'k', long = "key")]
-        keys: Vec<String>,
-        /// Inject all KV secrets belonging to preset(s) (repeatable)
-        #[arg(long = "preset")]
-        presets: Vec<String>,
-        /// Inject all KV secrets in the vault
-        #[arg(long)]
-        all: bool,
-        /// Command and arguments after `--`
-        #[arg(last = true, required = true)]
-        command: Vec<String>,
+        ttl: u64,
     },
     /// One-click restore/apply credentials for the current OS (requires real TTY human confirmation)
     Apply {
@@ -641,32 +690,76 @@ pub fn execute(cli: Cli) -> Result<i32> {
 
         Commands::Set {
             name,
+            account,
+            url,
             note,
             preset,
             stdin,
+            no_secret,
             json: as_json,
         } => {
             validate_entry_name(&name)?;
+            let account_clean = match account {
+                Some(a) => Some(validate_metadata_field("account", &a)?),
+                None => None,
+            };
+            let url_clean = match url {
+                Some(u) => Some(validate_url_field(&u)?),
+                None => None,
+            };
+            let note_clean = match note {
+                Some(n) => Some(validate_metadata_field("note", &n)?),
+                None => None,
+            };
+            if no_secret && account_clean.is_none() && url_clean.is_none() && note_clean.is_none() {
+                return Err(AppError::invalid_input(
+                    "`--no-secret` requires at least one metadata field (`--account`, `--url`, or `--note`).",
+                ));
+            }
             let preset_resolved = resolve_preset_arg(preset.as_deref(), &name)?;
             let passphrase = resolve_passphrase(&vault_path, true)?;
             let mut vault = load_vault(&vault_path, &passphrase)?;
 
-            let secret_val: Zeroizing<String> = if stdin {
-                let mut buf = String::new();
-                io::stdin()
-                    .read_to_string(&mut buf)
-                    .map_err(|e| AppError::io("Failed reading secret from stdin", e))?;
-                let trimmed = buf.trim_end_matches(&['\r', '\n'][..]).to_string();
-                Zeroizing::new(trimmed)
+            let entry = if no_secret {
+                if let Some(existing) = vault.entries.get(&name) {
+                    if existing.value.is_some() || existing.kind == EntryKind::File {
+                        return Err(AppError::invalid_input(format!(
+                            "Refusing to overwrite existing secret/file entry '{name}' with `--no-secret`. Run `allkey rm {name}` first if you intend to replace it."
+                        )));
+                    }
+                }
+                VaultEntry::new_kv_with_meta(
+                    None,
+                    preset_resolved.clone(),
+                    account_clean,
+                    url_clean,
+                    note_clean,
+                )
             } else {
-                crate::session::prompt_passphrase(&format!("Enter secret value for {name}: "))?
+                let secret_val: Zeroizing<String> = if stdin {
+                    let mut buf = String::new();
+                    io::stdin()
+                        .read_to_string(&mut buf)
+                        .map_err(|e| AppError::io("Failed reading secret from stdin", e))?;
+                    let trimmed = buf.trim_end_matches(&['\r', '\n'][..]).to_string();
+                    Zeroizing::new(trimmed)
+                } else {
+                    crate::session::prompt_passphrase(&format!("Enter secret value for {name}: "))?
+                };
+
+                if secret_val.is_empty() {
+                    return Err(AppError::invalid_input("Secret value cannot be empty"));
+                }
+
+                VaultEntry::new_kv_with_meta(
+                    Some(secret_val.to_string()),
+                    preset_resolved.clone(),
+                    account_clean,
+                    url_clean,
+                    note_clean,
+                )
             };
 
-            if secret_val.is_empty() {
-                return Err(AppError::invalid_input("Secret value cannot be empty"));
-            }
-
-            let entry = VaultEntry::new_kv(secret_val.to_string(), preset_resolved.clone(), note.clone());
             let summary = entry.summary(&name);
             vault.entries.insert(name.clone(), entry);
             save_vault(&vault_path, &mut vault, &passphrase)?;
@@ -682,11 +775,19 @@ pub fn execute(cli: Cli) -> Result<i32> {
                 }
                 println!("{}", serde_json::to_string_pretty(&payload).unwrap());
             } else {
-                println!(
-                    "Saved KV secret '{}' (preset: {})",
-                    name,
-                    preset_resolved.as_deref().unwrap_or("custom")
-                );
+                if no_secret {
+                    println!(
+                        "Saved metadata entry '{}' (preset: {}, no secret)",
+                        name,
+                        preset_resolved.as_deref().unwrap_or("custom")
+                    );
+                } else {
+                    println!(
+                        "Saved KV secret '{}' (preset: {})",
+                        name,
+                        preset_resolved.as_deref().unwrap_or("custom")
+                    );
+                }
                 if let Some(cs) = &cloud_sync {
                     print_auto_sync_outcome(cs);
                 }
@@ -704,6 +805,10 @@ pub fn execute(cli: Cli) -> Result<i32> {
             json: as_json,
         } => {
             validate_entry_name(&name)?;
+            let note_clean = match note {
+                Some(n) => Some(validate_metadata_field("note", &n)?),
+                None => None,
+            };
             let src = expand_tilde_path(&file)?;
             if !src.is_file() {
                 return Err(AppError::not_found(format!(
@@ -743,7 +848,7 @@ pub fn execute(cli: Cli) -> Result<i32> {
                 target,
                 parsed_mode,
                 preset_resolved.clone(),
-                note,
+                note_clean,
             );
             let summary = entry.summary(&name);
             vault.entries.insert(name.clone(), entry);
@@ -857,11 +962,13 @@ pub fn execute(cli: Cli) -> Result<i32> {
 
         Commands::List {
             preset,
+            query,
             json: as_json,
         } => {
-            let passphrase = resolve_passphrase(&vault_path, true)?;
+            let allow_prompt = is_interactive_tty() && !as_json;
+            let passphrase = resolve_passphrase(&vault_path, allow_prompt)?;
             let vault = load_vault(&vault_path, &passphrase)?;
-            let summaries = vault.summaries(preset.as_deref());
+            let summaries = vault.summaries_filtered(preset.as_deref(), query.as_deref());
 
             if as_json {
                 println!(
@@ -875,22 +982,109 @@ pub fn execute(cli: Cli) -> Result<i32> {
                     .unwrap()
                 );
             } else if summaries.is_empty() {
-                println!("Vault is empty (0 entries).");
+                if preset.is_some() || query.is_some() {
+                    println!("No matching entries found (0 entries).");
+                } else {
+                    println!("Vault is empty (0 entries).");
+                }
             } else {
                 println!(
-                    "{:<24} {:<6} {:<11} {:<26} {}",
-                    "NAME", "TYPE", "PRESET", "UPDATED", "NOTE"
+                    "{:<24} {:<6} {:<11} {:<24} URL / NOTE",
+                    "NAME", "TYPE", "PRESET", "ACCOUNT"
                 );
                 for s in &summaries {
+                    let url_note = match (s.url.as_deref(), s.note.as_deref()) {
+                        (Some(u), Some(n)) => format!(
+                            "{} — {}",
+                            sanitize_terminal_display(u),
+                            sanitize_terminal_display(n)
+                        ),
+                        (Some(u), None) => sanitize_terminal_display(u),
+                        (None, Some(n)) => sanitize_terminal_display(n),
+                        (None, None) => String::new(),
+                    };
+                    let account_disp = s
+                        .account
+                        .as_deref()
+                        .map(sanitize_terminal_display)
+                        .unwrap_or_else(|| "-".to_string());
                     println!(
-                        "{:<24} {:<6} {:<11} {:<26} {}",
-                        s.name,
-                        s.kind.as_str(),
-                        s.preset.as_deref().unwrap_or("-"),
-                        s.updated_at,
-                        s.note.as_deref().unwrap_or("")
+                        "{:<24} {:<6} {:<11} {:<24} {}",
+                        sanitize_terminal_display(&s.name),
+                        s.display_type(),
+                        s.preset
+                            .as_deref()
+                            .map(sanitize_terminal_display)
+                            .unwrap_or_else(|| "-".to_string()),
+                        account_disp,
+                        url_note
                     );
                 }
+            }
+            Ok(0)
+        }
+
+        Commands::Show {
+            name,
+            json: as_json,
+        } => {
+            validate_entry_name(&name)?;
+            let allow_prompt = is_interactive_tty() && !as_json;
+            let passphrase = resolve_passphrase(&vault_path, allow_prompt)?;
+            let vault = load_vault(&vault_path, &passphrase)?;
+            let entry = vault.entries.get(&name).ok_or_else(|| {
+                AppError::not_found(format!("Entry '{name}' not found in vault"))
+            })?;
+            let summary = entry.summary(&name);
+            drop(vault);
+
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "vault": vault_path.display().to_string(),
+                        "zero_plaintext": true,
+                        "entry": summary
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!("Name:    {}", sanitize_terminal_display(&summary.name));
+                println!("Type:    {}", summary.display_type());
+                println!(
+                    "Preset:  {}",
+                    summary
+                        .preset
+                        .as_deref()
+                        .map(sanitize_terminal_display)
+                        .unwrap_or_else(|| "-".to_string())
+                );
+                if let Some(acc) = &summary.account {
+                    println!("Account: {}", sanitize_terminal_display(acc));
+                }
+                if let Some(u) = &summary.url {
+                    println!("URL:     {}", sanitize_terminal_display(u));
+                }
+                if let Some(f) = &summary.filename {
+                    println!("File:    {}", sanitize_terminal_display(f));
+                }
+                if let Some(t) = &summary.target_path {
+                    println!("Target:  {}", sanitize_terminal_display(t));
+                }
+                if let Some(n) = &summary.note {
+                    println!("Note:    {}", sanitize_terminal_display(n));
+                }
+                let secret_status = if !summary.has_secret {
+                    "[none]".to_string()
+                } else if summary.kind == EntryKind::File {
+                    "[hidden — encrypted file; restore via `allkey apply`]".to_string()
+                } else {
+                    format!(
+                        "[hidden — run `allkey copy {name}` or `allkey reveal {name}` in a local terminal]"
+                    )
+                };
+                println!("Secret:  {secret_status}");
+                println!("Updated: {}", summary.updated_at);
             }
             Ok(0)
         }
@@ -945,23 +1139,64 @@ pub fn execute(cli: Cli) -> Result<i32> {
             Ok(0)
         }
 
-        Commands::Run {
-            prompt,
-            non_interactive,
-            keys,
-            presets,
-            all,
-            command,
-        } => {
-            if !all && keys.is_empty() && presets.is_empty() {
+        Commands::Copy { name, ttl } => {
+            execute_copy(&vault_path, &name, ttl)?;
+            Ok(0)
+        }
+
+        Commands::Reveal { name } => {
+            execute_reveal(&vault_path, &name)?;
+            Ok(0)
+        }
+
+        Commands::ClipboardClear { ttl } => {
+            run_clipboard_clear_worker(ttl)?;
+            Ok(0)
+        }
+
+        Commands::Run(args) => {
+            if !args.all && args.keys.is_empty() && args.presets.is_empty() {
                 return Err(AppError::invalid_input(
                     "Specify at least one of -k <NAME>, --preset <PRESET>, or --all",
                 ));
             }
-            let program = command.first().ok_or_else(|| AppError::invalid_input("Missing command"))?;
-            let mode = PromptMode::resolve(non_interactive, prompt)?;
-            let vault = load_for_run(&vault_path, mode, program, &keys, &presets, all)?;
-            run_with_redaction(&vault, &keys, &presets, all, &command)
+            let program = args
+                .command
+                .first()
+                .ok_or_else(|| AppError::invalid_input("Missing command"))?;
+            let mode = PromptMode::resolve(args.non_interactive, args.prompt)?;
+            let vault = load_for_run(
+                &vault_path,
+                mode,
+                program,
+                &args.keys,
+                &args.presets,
+                args.all,
+                false,
+            )?;
+            run_with_redaction(vault, &args.keys, &args.presets, args.all, &args.command)
+        }
+
+        Commands::Exec(args) => {
+            if !args.all && args.keys.is_empty() && args.presets.is_empty() {
+                return Err(AppError::invalid_input(
+                    "Specify at least one of -k <NAME>, --preset <PRESET>, or --all",
+                ));
+            }
+            let program = args
+                .command
+                .first()
+                .ok_or_else(|| AppError::invalid_input("Missing command"))?;
+            let mode = PromptMode::resolve(args.non_interactive, args.prompt)?;
+            let vault = load_for_exec(
+                &vault_path,
+                mode,
+                program,
+                &args.keys,
+                &args.presets,
+                args.all,
+            )?;
+            exec_direct(vault, &args.keys, &args.presets, args.all, &args.command)
         }
 
         Commands::Apply {
@@ -1053,7 +1288,7 @@ pub fn execute(cli: Cli) -> Result<i32> {
                 println!();
                 println!("================================================================");
                 println!("  OFFLINE RECOVERY CODE (NOT SAVED TO DISK — RECORD IT NOW!)");
-                println!("  {}", &*recovery_code);
+                println!("  {}", *recovery_code);
                 println!("================================================================");
                 println!();
                 println!("Write this code on paper or store it in a physical safe / offline photo.");
@@ -1524,8 +1759,8 @@ fn execute_notes_blind(vault_path: &Path, action: NotesCommand) -> Result<i32> {
                 println!("No unlocked notes found (0 items).");
             } else {
                 println!(
-                    "{:<28} {:<16} {:<10} {:<26} {}",
-                    "TITLE", "FOLDER", "CANDIDATES", "MODIFIED", "ID"
+                    "{:<28} {:<16} {:<10} {:<26} ID",
+                    "TITLE", "FOLDER", "CANDIDATES", "MODIFIED"
                 );
                 println!("{}", "-".repeat(96));
                 for item in &items {

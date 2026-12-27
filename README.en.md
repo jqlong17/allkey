@@ -309,12 +309,20 @@ Only **6 zero-plaintext tools** are exposed at the protocol layer; any request f
 
 | MCP Tool | Purpose (Strictly 0 Plaintext Output) |
 | --- | --- |
-| `allkey_list` | List vault metadata catalog (name / kind / preset / note; requires local `allkey unlock`) |
+| `allkey_list` | List vault metadata catalog (name / kind / `has_secret` / preset / account / url / note; supports `preset` and `query` filters; requires local `allkey unlock`) |
 | `allkey_scan` | Zero-leak inventory of local credential paths and permissions |
 | `allkey_presets` | Query the 8 built-in presets and standard key templates |
 | `allkey_notes_list` | List unlocked Apple Notes (or local directory) titles and candidate counts with zero body output |
 | `allkey_notes_mask` | Mask secrets locally into `__SECRET_N__` placeholders with a 15-min encrypted `.age` session |
 | `allkey_notes_commit` | Re-hydrate real secrets locally into `vault.age` using AI's mapping, then wipe the temp session |
+
+> Hard security boundary: `allkey copy`, `allkey reveal`, `allkey exec`, and `allkey show` are **never exposed** to the native MCP server.
+
+#### Human-Only `allkey copy` / `allkey reveal`, `allkey exec`, and Metadata Entries
+
+- **Human-only secret retrieval (`allkey copy` / `allkey reveal`)**: Strictly enforces a three-stream local TTY (`stdin`, `stdout`, and `stderr` must all be terminals) and mandatory fresh master-passphrase re-authentication (strictly ignores `ALLKEY_PASSPHRASE` and cached sessions, never writes/refreshes sessions; prompt goes to `stderr` so `copy` emits strictly zero `stdout`). `allkey copy <NAME> [--ttl 30]` copies a KV secret to the OS clipboard (refusing remote SSH sessions so secrets are never written to a remote desktop clipboard) and spawns a detached auto-clear timer (`1..=300` seconds) verified via salted SHA-256 so newer user clipboard contents are never clobbered. `allkey reveal <NAME>` prints a prominent warning to `stderr` and displays the plaintext once on `stdout` (permitted in interactive SSH terminals). Non-TTY, piped, or AI subprocess calls are rejected with `tty_required`.
+- **Direct unredacted execution (`allkey exec`)**: Shares `-k` / `--preset` / `--all` / `--prompt` / `--non-interactive` selectors with `allkey run`, drops unselected vault secrets and strips `ALLKEY_PASSPHRASE` before launch, and inherits stdio directly with NO redaction (in-place `exec` PID replacement on Unix; direct child spawn+wait on Windows). **Non-TTY anti-escalation guard**: in any non-TTY/piped environment without `ALLKEY_PASSPHRASE`, `exec` **never reuses unlocked session caches**—failing closed with `tty_required` unless the human explicitly passes `--prompt gui` on a local desktop for fresh interactive approval. Intended **only for trusted human interactive apps and long-running daemons**—AI agents must **never** invoke `allkey exec`, `allkey copy`, or `allkey reveal`, and must continue using `allkey run`.
+- **Non-sensitive metadata entries (`--account` / `--url` / `--no-secret` / `allkey show` / `allkey list -q`)**: Attach `--account` and `--url` (rejecting embedded `scheme://user:pass@host` credentials) to any entry, or store passwordless info entries with `--no-secret` (which refuses to overwrite existing secrets or files). Inspect safely with `allkey show <NAME>` and search with `allkey list -q <TEXT>` (zero plaintext). When syncing `account`/`url` fields across multiple machines, upgrade all writing clients to the latest version (older `v0.5.1` clients can read safely, but writing from `v0.5.1` drops unknown fields; starting from this release, unknown future fields are preserved automatically across writes).
 
 ### 3. Never Get Locked Out: Offline Emergency Recovery (`allkey recovery`)
 
@@ -346,7 +354,7 @@ Trustworthy security tools must be upfront about both their strengths and their 
 | `allkey lock [--json]` | Clear active unlock session and scrub legacy caches immediately |
 | `allkey recovery [--out <path>] [--json]` | Generate offline recovery code (`AK-XXXX-...`) & export `<vault>.recovery.age` |
 | `allkey scan [--json]` | Zero-leak inventory of local credential paths & permissions (never reads contents) |
-| `allkey set <NAME> [--preset <p>] [--note "<text>"] [--stdin] [--json]` | Store a secret via hidden prompt or `--stdin` (plaintext CLI args forbidden) |
+| `allkey set <NAME> [--account <text>] [--url <url>] [--preset <p>] [--note "<text>"] [--stdin \| --no-secret] [--json]` | Store a secret via hidden prompt or `--stdin`, or store non-sensitive metadata with `--no-secret` (forbids CLI plaintext secrets and embedded URL passwords) |
 | `allkey set-file <NAME> --file <path> [--target <path>] [--preset <p>] [--mode <octal>] [--json]` | Encrypt and store a multi-line config or private key file |
 | `allkey import <ssh\|github\|npm\|pypi\|wireguard\|apple-dev\|proxy\|notes> [--file <path>] [--clipboard] [--dry-run] [--yes] [--json]` | Import existing local configs or offline-parse plaintext notes |
 | `allkey paste [--clipboard] [--clear-clipboard] [--stdin] [--file <path>] [--dry-run] [--yes] [--json]` | Offline clipboard migration shortcut (masked preview + clipboard auto-clear) |
@@ -354,10 +362,14 @@ Trustworthy security tools must be upfront about both their strengths and their 
 | `allkey notes mask [--title <title> \| --id <id> \| --file <path> \| --clipboard \| --stdin] [--json]` | Blind Migration Step 2: 4-sieve local masking into `__SECRET_N__` placeholders |
 | `allkey notes commit --session <id> (--mapping <json> \| --mapping-file <path>) [--json]` | Blind Migration Step 3: re-hydrate real secrets locally into `vault.age` (Auto-Sync) & wipe temp session |
 | `allkey cloud <icloud\|github\|webdav\|dir\|push\|pull\|status\|off> [--json]` | Zero-knowledge encrypted cloud sync + Auto-Sync |
-| `allkey list [--preset <p>] [--json]` | AI-safe metadata catalog (zero plaintext) |
+| `allkey list [--preset <p>] [-q/--query <text>] [--json]` | AI-safe metadata catalog with preset/query filtering (`kv`/`info`/`file`, account, url, note; zero plaintext) |
+| `allkey show <NAME> [--json]` | AI-safe single-entry metadata view (account, url, note, secret status; zero plaintext) |
 | `allkey presets [--json]` | Show the 8 built-in credential presets & key templates |
 | `allkey rm <NAME> [--json]` | Remove an entry from the vault |
+| `allkey copy <NAME> [--ttl <1..300>]` | Human-only: strict 3-stream TTY + forced re-auth; copies KV secret to OS clipboard with verified auto-clear (default 30s, no `--json`) |
+| `allkey reveal <NAME>` | Human-only: strict 3-stream TTY + forced re-auth; warns and displays KV plaintext once on local terminal (no `--json`) |
 | `allkey run [--prompt <mode>] [--non-interactive] [-k <NAME> ...] [--preset <p> ...] [--all] -- <CMD> [ARGS...]` | AI-blind execution: in-memory env injection + 4KB sliding-window redaction |
+| `allkey exec [--prompt <mode>] [--non-interactive] [-k <NAME> ...] [--preset <p> ...] [--all] -- <CMD> [ARGS...]` | Human-only direct unredacted execution (Unix `exec` / Windows direct child); never reuses unlocked sessions over non-TTY pipes (requires `ALLKEY_PASSPHRASE` or local `--prompt gui` approval); NEVER for AI agents |
 | `allkey apply [<preset>\|all] [--dry-run] [--yes] [--json]` | Restore credentials for the current OS (real-TTY confirmation, `.bak` backup, `0600`/`0700`) |
 | `allkey sync [--dir <path> \| --git <repo> \| --ssh <user@host:path>] [--json]` | Peer-to-peer bidirectional sync for encrypted `vault.age` |
 | `allkey update [--check] [--version <tag>] [--method <auto\|homebrew\|direct>] [--force] [--json]` | Dual-channel updater: delegates Homebrew Cellar installs to `brew upgrade`, guides Cargo installs, and atomically updates standalone binaries with mandatory `SHA256SUMS.txt` verification |
