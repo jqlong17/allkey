@@ -120,68 +120,42 @@ fn available_credentials_skip_gui_preserve_stdin_and_do_not_forward_master_passp
     assert!(out.stderr.is_empty());
 }
 
+#[test]
+fn excessive_ttl_is_rejected_before_writing_or_prompting() {
+    let home = tempfile::tempdir().unwrap();
+    for args in [&["init"][..], &["unlock"], &["unlock", "--device"]] {
+        let out = allkey(home.path())
+            .args(args)
+            .args(["--ttl", "18446744073709551615", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        let error: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(error["error"], "invalid_input");
+    }
+    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
-fn missing_expiry_metadata_cannot_authorize_secret_service_lookup() {
+fn linux_session_does_not_search_path_for_helpers() {
     use std::os::unix::fs::PermissionsExt;
     let home = tempfile::tempdir().unwrap();
-    let helper = home.path().join("secret-tool");
-    fs::write(&helper, "#!/bin/sh\n: > \"$ALLKEY_HOME/queried\"\n").unwrap();
-    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    for name in ["secret-tool", "keyctl"] {
+        let helper = home.path().join(name);
+        fs::write(&helper, "#!/bin/sh\n: > \"$ALLKEY_HOME/queried\"\n").unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let out = allkey(home.path())
         .env_remove("ALLKEY_DISABLE_KEYRING")
         .env("PATH", home.path())
+        .env("ALLKEY_TEST_HELPERS", home.path())
         .args(["run", "--non-interactive", "--all", "--", "must-not-start"])
         .output()
         .unwrap();
     assert!(String::from_utf8_lossy(&out.stderr).contains("vault_locked"));
     assert!(!home.path().join("queried").exists());
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn non_interactive_runs_only_search_unlocked_secret_service_items() {
-    use std::os::unix::fs::PermissionsExt;
-    let home = tempfile::tempdir().unwrap();
-    let helper = home.path().join("secret-tool");
-    fs::write(&helper, r#"#!/bin/sh
-case "$1" in
-    store) /bin/cat >/dev/null ;;
-    search)
-        [ "$#" = 5 ] && [ "$2" = service ] && [ "$3" = allkey-vault ] && [ "$4" = account ] || exit 1
-        printf '[/1]\nlabel = allkey vault session\n'
-        if [ -z "$LOCKED" ]; then printf 'secret = synthetic-session\n'; fi
-        printf 'created = 2026-01-01 00:00:00\nmodified = \n' ;;
-    *) : > "$ALLKEY_HOME/unexpected"; exit 1 ;;
-esac
-"#).unwrap();
-    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
-    let cli = || {
-        let mut cmd = allkey(home.path());
-        cmd.env_remove("ALLKEY_DISABLE_KEYRING")
-            .env("PATH", home.path());
-        cmd
-    };
-    let init = cli()
-        .env("ALLKEY_PASSPHRASE", "synthetic-session")
-        .args(["init", "--ttl", "900"])
-        .output()
-        .unwrap();
-    assert!(init.status.success());
-    for locked in ["", "1"] {
-        let out = cli()
-            .env("LOCKED", locked)
-            .args(["run", "--non-interactive", "--all", "--", "/bin/true"])
-            .output()
-            .unwrap();
-        assert_eq!(out.status.success(), locked.is_empty());
-        assert!(out.stdout.is_empty());
-        assert_eq!(
-            String::from_utf8_lossy(&out.stderr).contains("vault_locked"),
-            !locked.is_empty()
-        );
-    }
-    assert!(!home.path().join("unexpected").exists());
 }
 
 #[test]

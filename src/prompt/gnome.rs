@@ -34,6 +34,10 @@ pub(super) fn choose_scope(description: &str, deadline: Instant) -> Result<bool>
             let message = resolve!(gcr_prompt_set_message, SetText);
             let description = resolve!(gcr_prompt_set_description, SetText);
             let choice = resolve!(gcr_prompt_set_choice_label, SetText);
+            let set_checked = resolve!(
+                gcr_prompt_set_choice_chosen,
+                unsafe extern "C" fn(Ptr, c_int)
+            );
             let confirm = resolve!(
                 gcr_prompt_confirm,
                 unsafe extern "C" fn(Ptr, Ptr, *mut Ptr) -> c_int
@@ -54,6 +58,7 @@ pub(super) fn choose_scope(description: &str, deadline: Instant) -> Result<bool>
             message(prompt, c"Authorize this run".as_ptr());
             description(prompt, details.as_ptr());
             choice(prompt, label.as_ptr());
+            set_checked(prompt, 0);
             let reply = confirm(prompt, null_mut(), null_mut());
             let share = checked(prompt);
             close(prompt);

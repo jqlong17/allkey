@@ -1871,7 +1871,7 @@ fn clear_webdav_password(url: &str, user: &str) -> Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = Command::new("secret-tool")
+        let _ = Command::new(crate::session::SECRET_TOOL)
             .args(["clear", "service", "allkey-cloud-webdav", "account", &account])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1946,7 +1946,7 @@ fn load_webdav_macos_keychain(account: &str) -> Result<Option<Zeroizing<String>>
 
 #[cfg(target_os = "linux")]
 fn store_webdav_linux_secret_tool(account: &str, password: &str) -> Result<()> {
-    let mut child = Command::new("secret-tool")
+    let mut child = Command::new(crate::session::SECRET_TOOL)
         .args([
             "store",
             "--label=allkey cloud webdav",
@@ -1977,7 +1977,7 @@ fn store_webdav_linux_secret_tool(account: &str, password: &str) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 fn load_webdav_linux_secret_tool(account: &str) -> Result<Option<Zeroizing<String>>> {
-    let out = Command::new("secret-tool")
+    let out = Command::new(crate::session::SECRET_TOOL)
         .args(["lookup", "service", "allkey-cloud-webdav", "account", account])
         .stdin(Stdio::null())
         .stderr(Stdio::null())

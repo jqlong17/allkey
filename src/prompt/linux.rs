@@ -78,7 +78,7 @@ fn local_session(info: &str) -> bool {
     let has = |field| info.lines().any(|line| line == field);
     has("Remote=no")
         && has("Active=yes")
-        && !has("LockedHint=yes")
+        && has("LockedHint=no")
         && (has("Type=x11") || has("Type=wayland"))
 }
 
@@ -93,7 +93,7 @@ fn check_desktop(deadline: Instant) -> Result<()> {
         return Err(unavailable());
     }
     if Path::new("/run/systemd/seats").is_dir() {
-        let session = std::env::var("XDG_SESSION_ID").unwrap_or_else(|_| "self".into());
+        // Ask logind for the caller. An environment-supplied session may belong to another login.
         let info = exchange(
             Command::new("/usr/bin/loginctl").args([
                 "show-session",
@@ -107,7 +107,7 @@ fn check_desktop(deadline: Instant) -> Result<()> {
                 "-p",
                 "Type",
                 "--",
-                &session,
+                "self",
             ]),
             "",
             deadline,
@@ -181,6 +181,12 @@ fn response(output: &[u8], confirm: bool) -> Result<Answer> {
     })
 }
 
+fn escape_description(text: &str) -> String {
+    text.replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A")
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn ask(_: &Path, description: &str, _: bool, deadline: Instant) -> Result<Answer> {
     check_desktop(deadline)?;
@@ -194,7 +200,7 @@ pub(super) fn ask(_: &Path, description: &str, _: bool, deadline: Instant) -> Re
                 "Install graphical pinentry or run `allkey unlock` in a terminal.",
             )
         })?;
-    let escaped = description.replace('%', "%25").replace('\n', "%0A");
+    let escaped = escape_description(description);
     let header =
         format!("SETTITLE Unlock allkey\nSETDESC {escaped}%0A%0A{SCOPE_NOTE}\nSETCANCEL Cancel\n");
     let remember = if program == GNOME {
@@ -233,15 +239,27 @@ mod tests {
         assert!(local_session(
             "Remote=no\nActive=yes\nType=wayland\nLockedHint=no"
         ));
-        assert!(!local_session("Remote=yes\nActive=yes\nType=x11"));
+        assert!(!local_session(
+            "Remote=yes\nActive=yes\nType=x11\nLockedHint=no"
+        ));
+        assert!(!local_session("Remote=no\nActive=yes\nType=x11"));
+        assert!(!local_session(
+            "Remote=no\nActive=yes\nType=wayland\nLockedHint=unknown"
+        ));
+        assert!(!local_session(
+            "Remote=no\nActive=no\nType=wayland\nLockedHint=no"
+        ));
         assert!(!local_session(
             "Remote=no\nActive=yes\nType=x11\nLockedHint=yes"
         ));
-        assert!(!local_session("Remote=no\nActive=yes\nType=tty"));
+        assert!(!local_session(
+            "Remote=no\nActive=yes\nType=tty\nLockedHint=no"
+        ));
     }
 
     #[test]
     fn pinentry_data_is_decoded_once_and_errors_cannot_approve() {
+        assert_eq!(escape_description("%0A\r\n"), "%250A%0D%0A");
         let answer = response(b"OK\nD  a+%25%0A\r\nD %C3%A9 \nOK\n", false).unwrap();
         assert_eq!(*answer.password, " a+%\né ");
         assert!(!answer.remember);

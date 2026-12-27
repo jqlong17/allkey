@@ -483,6 +483,9 @@ fn recovery_also_requires_terminal_output() {
 pub fn execute(cli: Cli) -> Result<i32> {
     let vault_path = resolve_vault_path(cli.vault.as_deref())?;
 
+    if let Commands::Init { ttl, .. } | Commands::Unlock { ttl, .. } = &cli.command {
+        crate::session::session_ttl(*ttl)?;
+    }
     match cli.command {
         Commands::Init {
             force,
@@ -606,16 +609,16 @@ pub fn execute(cli: Cli) -> Result<i32> {
                     vault_path.display()
                 )));
             }
-            let _guard = device
+            let device_guard = device
                 .then(|| crate::prompt::device_terminal_lock(&vault_path))
                 .transpose()?;
-            let passphrase = if device {
+            let passphrase = if let Some((_, deadline)) = &device_guard {
                 let reason = format!(
                     "{}\nShare the entire vault with this OS user for {} seconds",
                     crate::prompt::command_description(&vault_path, "unlock --device"),
                     ttl.max(1)
                 );
-                device::unlock(&vault_path, &reason)?
+                crate::prompt::device_passphrase(&vault_path, reason, *deadline)?
             } else if let Ok(env_pw) = std::env::var("ALLKEY_PASSPHRASE") {
                 if !env_pw.is_empty() {
                     Zeroizing::new(env_pw)
@@ -628,6 +631,12 @@ pub fn execute(cli: Cli) -> Result<i32> {
 
             // Verify passphrase against the vault before caching it
             let _ = load_vault(&vault_path, &passphrase)?;
+            if device_guard
+                .as_ref()
+                .is_some_and(|(_, deadline)| std::time::Instant::now() >= *deadline)
+            {
+                return Err(crate::prompt::timeout());
+            }
             let status = store_passphrase(&vault_path, &passphrase, ttl, allow_file_cache)?;
 
             if as_json {

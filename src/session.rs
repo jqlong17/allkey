@@ -105,14 +105,22 @@ pub(crate) fn vault_locked() -> AppError {
     )
 }
 
+// Use the same seconds range as keyctl on every platform.
+pub(crate) fn session_ttl(seconds: u64) -> Result<u32> {
+    u32::try_from(seconds.max(1))
+        .map_err(|_| AppError::invalid_input("Session TTL cannot exceed 4294967295 seconds."))
+}
+
 pub fn store_passphrase(
     vault_path: &Path,
     passphrase: &str,
     ttl_secs: u64,
     allow_file_cache: bool,
 ) -> Result<SessionStatus> {
-    let effective_ttl = ttl_secs.max(1);
-    let expires = Utc::now() + Duration::seconds(effective_ttl as i64);
+    let effective_ttl = session_ttl(ttl_secs)?;
+    let expires = Utc::now()
+        .checked_add_signed(Duration::seconds(i64::from(effective_ttl)))
+        .ok_or_else(|| AppError::invalid_input("Session expiry is out of range."))?;
     let expires_str = expires.to_rfc3339();
     let account = vault_account_id(vault_path);
 
@@ -555,8 +563,22 @@ fn clear_macos_keychain(account: &str) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) const SECRET_TOOL: &str = "/usr/bin/secret-tool";
+#[cfg(target_os = "linux")]
+const KEYCTL: &str = "/usr/bin/keyctl";
+
+#[cfg(target_os = "linux")]
+fn keyring_tool(path: &str) -> Command {
+    #[cfg(test)]
+    if let Some(dir) = std::env::var_os("ALLKEY_TEST_HELPERS") {
+        return Command::new(Path::new(&dir).join(Path::new(path).file_name().unwrap()));
+    }
+    Command::new(path)
+}
+
+#[cfg(target_os = "linux")]
 fn store_linux_secret_tool(account: &str, passphrase: &str) -> Result<()> {
-    let mut child = Command::new("secret-tool")
+    let mut child = keyring_tool(SECRET_TOOL)
         .args([
             "store",
             "--label=allkey vault session",
@@ -590,7 +612,7 @@ fn store_linux_secret_tool(account: &str, passphrase: &str) -> Result<()> {
 fn load_linux_secret_tool(account: &str) -> Result<Option<Zeroizing<String>>> {
     // Unlike lookup, search without --unlock never requests a collection unlock.
     let output = crate::prompt::linux::exchange(
-        Command::new("secret-tool")
+        keyring_tool(SECRET_TOOL)
             .env("LC_ALL", "C")
             .args(["search", "service", "allkey-vault", "account", account]),
         "",
@@ -610,7 +632,7 @@ fn secret_tool_password(output: &[u8]) -> Option<&str> {
 
 #[cfg(target_os = "linux")]
 fn clear_linux_secret_tool(account: &str) -> Result<()> {
-    let status = Command::new("secret-tool")
+    let status = keyring_tool(SECRET_TOOL)
         .args(["clear", "service", "allkey-vault", "account", account])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -630,9 +652,9 @@ fn keyctl_key_desc(account: &str) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn store_linux_keyctl(account: &str, passphrase: &str, ttl_secs: u64) -> Result<()> {
+fn store_linux_keyctl(account: &str, passphrase: &str, ttl_secs: u32) -> Result<()> {
     let desc = keyctl_key_desc(account);
-    let mut child = Command::new("keyctl")
+    let mut child = keyring_tool(KEYCTL)
         .args(["padd", "user", &desc, "@u"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -657,24 +679,24 @@ fn store_linux_keyctl(account: &str, passphrase: &str, ttl_secs: u64) -> Result<
         return Err(AppError::command("keyctl padd returned invalid key id"));
     }
 
-    let timeout_str = ttl_secs.max(1).min(u32::MAX as u64).to_string();
-    let timeout_status = Command::new("keyctl")
+    let timeout_str = ttl_secs.to_string();
+    let timeout_set = keyring_tool(KEYCTL)
         .args(["timeout", &key_id, &timeout_str])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map_err(|e| AppError::io("Failed setting keyctl timeout", e))?;
+        .is_ok_and(|status| status.success());
 
-    if !timeout_status.success() {
+    if !timeout_set {
         // Avoid leaving an un-expiring key in kernel memory.
-        let _ = Command::new("keyctl")
+        let _ = keyring_tool(KEYCTL)
             .args(["revoke", &key_id])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        let _ = Command::new("keyctl")
+        let _ = keyring_tool(KEYCTL)
             .args(["unlink", &key_id, "@u"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -689,7 +711,7 @@ fn store_linux_keyctl(account: &str, passphrase: &str, ttl_secs: u64) -> Result<
 #[cfg(target_os = "linux")]
 fn search_linux_keyctl_id(account: &str) -> Result<Option<String>> {
     let desc = keyctl_key_desc(account);
-    let out = Command::new("keyctl")
+    let out = keyring_tool(KEYCTL)
         .args(["search", "@u", "user", &desc])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -710,7 +732,7 @@ fn load_linux_keyctl(account: &str) -> Result<Option<Zeroizing<String>>> {
     let Some(key_id) = search_linux_keyctl_id(account)? else {
         return Ok(None);
     };
-    let out = Command::new("keyctl")
+    let out = keyring_tool(KEYCTL)
         .args(["pipe", &key_id])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -733,7 +755,7 @@ fn clear_linux_keyctl(account: &str) -> Result<bool> {
     let Some(key_id) = search_linux_keyctl_id(account)? else {
         return Ok(false);
     };
-    let revoked = Command::new("keyctl")
+    let revoked = keyring_tool(KEYCTL)
         .args(["revoke", &key_id])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -741,7 +763,7 @@ fn clear_linux_keyctl(account: &str) -> Result<bool> {
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
-    let unlinked = Command::new("keyctl")
+    let unlinked = keyring_tool(KEYCTL)
         .args(["unlink", &key_id, "@u"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -855,9 +877,22 @@ fn dpapi(bytes: &mut [u8], protect: bool) -> Result<Zeroizing<Vec<u8>>> {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ttl_is_checked_before_expiry_arithmetic() {
+        assert_eq!(session_ttl(0).unwrap(), 1);
+        assert_eq!(session_ttl(900).unwrap(), 900);
+        assert_eq!(session_ttl(u64::from(u32::MAX)).unwrap(), u32::MAX);
+        for ttl in [u64::from(u32::MAX) + 1, i64::MAX as u64, u64::MAX] {
+            assert_eq!(session_ttl(ttl).unwrap_err().code, "invalid_input");
+        }
+    }
 
     #[test]
     fn secret_tool_search_only_accepts_complete_unlocked_records() {

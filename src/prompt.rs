@@ -78,7 +78,7 @@ fn cancelled() -> AppError {
     AppError::new("prompt_cancelled", "Vault authorization was cancelled.")
 }
 
-fn timeout() -> AppError {
+pub(crate) fn timeout() -> AppError {
     AppError::new("prompt_timeout", "Vault authorization timed out.")
 }
 
@@ -124,7 +124,8 @@ pub(crate) fn resolve_interactive_passphrase(
                 return Err(vault_locked());
             }
             let description = command_description(path, operation);
-            return device_passphrase(path, &description, deadline);
+            let reason = format!("{description}\nScope: this command only");
+            return device_passphrase(path, reason, deadline);
         }
     }
     crate::session::read_hidden(&format!(
@@ -147,13 +148,11 @@ pub(crate) fn command_description(path: &Path, operation: &str) -> String {
     format!("allkey {operation}\nVault: {}", label(vault))
 }
 
-#[cfg(any(target_os = "macos", windows))]
-fn device_passphrase(
+pub(crate) fn device_passphrase(
     path: &Path,
-    description: &str,
+    reason: String,
     deadline: Instant,
 ) -> Result<Zeroizing<String>> {
-    let reason = format!("{description}\nScope: this command only");
     let vault = path.to_owned();
     wait_for_prompt(deadline, move || crate::device::unlock(&vault, &reason))
 }
@@ -225,7 +224,7 @@ fn remote_session() -> bool {
         .any(|key| std::env::var_os(key).is_some())
 }
 
-pub(crate) fn device_terminal_lock(path: &Path) -> Result<File> {
+pub(crate) fn device_terminal_lock(path: &Path) -> Result<(File, Instant)> {
     if !is_interactive_tty() || remote_session() || std::env::var_os("CI").is_some() {
         return Err(AppError::new(
             "device_unavailable",
@@ -234,7 +233,11 @@ pub(crate) fn device_terminal_lock(path: &Path) -> Result<File> {
     }
     #[cfg(any(target_os = "macos", windows))]
     if desktop::local_desktop() {
-        return vault_prompt_lock(path, Instant::now() + TIMEOUT).map(|(guard, _)| guard);
+        let deadline = Instant::now() + TIMEOUT;
+        let (guard, _) = vault_prompt_lock(path, deadline)?;
+        if desktop::local_desktop() {
+            return Ok((guard, deadline));
+        }
     }
     let _ = path;
     Err(AppError::new(
@@ -269,14 +272,12 @@ fn device_answer(
     deadline: Instant,
 ) -> Result<Answer> {
     let reason = device_reason(description, remember);
-    let vault = path.to_owned();
-    let password = wait_for_prompt(deadline, move || crate::device::unlock(&vault, &reason))?;
+    let password = device_passphrase(path, reason, deadline)?;
     Ok(Answer { password, remember })
 }
 
 // Native authentication can outlive the dialog deadline. Only the caller can
 // start a child or write a session, so a late result cannot grant access.
-#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
 fn wait_for_prompt<T: Send + 'static>(
     deadline: Instant,
     verify: impl FnOnce() -> Result<T> + Send + 'static,
@@ -527,6 +528,8 @@ mod tests {
             || -> Result<()> { panic!("expired request must not invoke authentication") },
         );
         assert_eq!(expired.unwrap_err().code, "prompt_timeout");
+        let expired = device_passphrase(Path::new("expired.age"), String::new(), Instant::now());
+        assert_eq!(expired.err().unwrap().code, "prompt_timeout");
         let late = wait_for_prompt(Instant::now() + Duration::from_millis(10), || {
             std::thread::sleep(Duration::from_millis(100));
             Ok(7)

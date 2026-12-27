@@ -61,6 +61,10 @@ allkey run --prompt auto -k GITHUB_TOKEN -- gh repo list
 | Windows | 本机控制台和兼容的 Windows Hello 提供程序。WebAuthn API v6 及以上使用本机通行密钥的 PRF 和 ChaCha20-Poly1305，凭据管理器仅保存密文。旧绑定和旧版 API 使用 RSA-OAEP SHA-256。主密码上限为 190 个 UTF-8 字节 | 会话使用当前用户的 DPAPI 加密文件。远程桌面不会打开本机授权窗。设备绑定不承诺 TPM 支持 |
 | Linux | `device status` 返回 `unsupported`。本地 X11 或 Wayland 桌面需安装 `/usr/bin` 下的 `pinentry-qt`、`pinentry-gnome3` 或 `pinentry-gtk-2` | 优先 Secret Service，查缓存只检索已解锁条目。也可用 `keyutils` 提供的内核密钥环 `keyctl`。无桌面时走终端或预先解锁 |
 
+Linux 使用 `/usr/bin/secret-tool` 和 `/usr/bin/keyctl`，忽略 `PATH`。若原先的 `secret-tool` 只在其他目录，WebDAV 也无法读取或清除密钥环里的旧口令。重新配置前先检查安装位置，否则 WebDAV 会沿用原有的 `0600` 文件回退（`cloud-webdav.cred`，可逆 Base64）。这与保险库会话的显式文件缓存选项相互独立。
+
+检测到 systemd 席位时，只接受 logind 为调用进程自身确认的活跃、本地、未锁定图形会话。没有会话归属的后台服务或缺少 `LockedHint=no` 时不会弹窗，可在本地终端预先解锁。没有 systemd 席位时仍按显示环境和 `XDG_SESSION_TYPE` 判断。
+
 Linux 按 `pinentry-qt`、`pinentry-gnome3`、`pinentry-gtk-2` 的顺序选择第一个已安装的前端。GNOME 在系统提示框（GCR 3 或 4）中提供默认未勾选的 **Share this vault for 15 minutes**，Qt 和 GTK 2 提供单独的按钮。在 pinentry 中输入保险库主密码时，再核对一次确认按钮上的授权范围。系统指纹服务 `fprintd` 验证成功也不能替代这一步。
 
 ### Mac 绑定升级和信任边界
@@ -87,7 +91,7 @@ allkey lock                        # 清除会话，保留绑定
 allkey device revoke               # 删除本机绑定，保留已有会话
 ```
 
-- `init` 的自动解锁和 `unlock`（含 `--device`）为兼容现有脚本，默认仍是 8 小时。`--ttl` 以秒计。桌面共享选项固定为 15 分钟。
+- `init` 的自动解锁和 `unlock`（含 `--device`）为兼容现有脚本，默认仍是 8 小时。`--ttl` 以秒计，上限为 4294967295，0 按 1 秒处理。`unlock --device` 排队、设备验证与保险库校验共用 60 秒，写缓存前若超时则放弃。桌面共享选项固定为 15 分钟。
 - `device enroll`、`device revoke` 和 `unlock --device` 需要本机桌面的交互终端，SSH 和 CI 不可用。换路径前在旧路径执行 `lock` 和 `device revoke`。更改主密码后重新绑定。
 - 过期限制后续读取。部分存储在下次访问时才清理。桌面共享和 `unlock --device` 不会启用文件回退。常规 `unlock` 与 `init` 只有显式指定 `--allow-file-cache` 才允许回退到 Base64 文件，Base64 可逆，请谨慎使用。
 - `lock` 无法移除其他进程已有的 `ALLKEY_PASSPHRASE`。不要在命令参数、聊天、服务单元或 MCP 请求中写入主密码。
@@ -177,6 +181,10 @@ Check the program and vault filenames and up to three key or preset names. Addit
 | Windows | Local console with a compatible Windows Hello provider. WebAuthn API v6 and later use a device-bound passkey PRF and ChaCha20-Poly1305. Credential Manager stores only ciphertext. Existing RSA-OAEP SHA-256 bindings and older APIs keep the original path. The passphrase limit is 190 UTF-8 bytes | User-scoped DPAPI-encrypted file. Remote Desktop cannot open this prompt. Enrollment makes no TPM guarantee |
 | Linux | No device enrollment. Local X11 or Wayland sessions need `pinentry-qt`, `pinentry-gnome3` or `pinentry-gtk-2` in `/usr/bin` | Secret Service cache reads search unlocked entries only. The kernel keyring via `keyctl` from `keyutils` is also supported. On headless systems use a terminal or unlock ahead of time |
 
+Linux runs `/usr/bin/secret-tool` and `/usr/bin/keyctl` independently of `PATH`. If `secret-tool` was installed elsewhere, WebDAV cannot read or clear its old keyring password either. Check the installation path before reconfiguring WebDAV to avoid its existing `0600` file fallback (`cloud-webdav.cred`, reversible Base64). This is separate from opt-in vault session files.
+
+On systems with systemd seats, logind must confirm an active local graphical session for the calling process with `LockedHint=no`. Detached services may need a prior unlock from a local terminal. Without systemd seats, desktop checks rely on the display environment and `XDG_SESSION_TYPE`.
+
 Linux checks for `pinentry-qt`, `pinentry-gnome3` and `pinentry-gtk-2` in that order and uses the first one it finds. The GNOME system prompt (GCR 3 or 4) leaves **Share this vault for 15 minutes** unchecked by default. Qt and GTK 2 offer separate buttons. Enter the vault master passphrase in pinentry and check the scope on the approval button. A successful system fingerprint check with `fprintd` cannot unlock an allkey vault on Linux.
 
 ### Mac binding upgrades and trust boundaries
@@ -203,7 +211,7 @@ allkey lock                        # End the session, keep enrollment
 allkey device revoke               # Remove enrollment, keep any active session
 ```
 
-Automatic unlock during `init` and explicit `unlock` (including `--device`) retain the 8-hour default. Set `--ttl` in seconds. Desktop sharing always lasts 15 minutes. Some backends clean up expired records upon the next access. The optional Base64 file fallback is reversible and requires explicit `--allow-file-cache` with ordinary `init` or `unlock`. Desktop sharing and `unlock --device` cannot enable it.
+Automatic unlock during `init` and explicit `unlock` (including `--device`) retain the 8-hour default. Set `--ttl` in seconds up to 4294967295. Zero means one second. Queuing, device approval and vault verification for `unlock --device` share a 60-second deadline, checked again before storing the session. Desktop sharing always lasts 15 minutes. Some backends clean up expired records upon the next access. The optional Base64 file fallback is reversible and requires explicit `--allow-file-cache` with ordinary `init` or `unlock`. Desktop sharing and `unlock --device` cannot enable it.
 
 Enrollment, revocation and `unlock --device` require a local desktop terminal outside SSH and CI. Lock and revoke at the old path before moving the vault. Re-enroll after changing its passphrase. Locking cannot clear a passphrase already set in another process's environment.
 
