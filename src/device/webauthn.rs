@@ -7,6 +7,12 @@ use chacha20poly1305::{
 };
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    OnceLock,
+};
+use std::time::Instant;
+use windows_sys::core::GUID;
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT},
     Graphics::Gdi::{
@@ -49,6 +55,8 @@ type Get = unsafe extern "system" fn(
     *const WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS,
     *mut *mut WEBAUTHN_ASSERTION,
 ) -> i32;
+type CancellationId = unsafe extern "system" fn(*mut GUID) -> i32;
+type Cancel = unsafe extern "system" fn(*const GUID) -> i32;
 type FreeAssertion = unsafe extern "system" fn(*const WEBAUTHN_ASSERTION);
 type List = unsafe extern "system" fn(
     *const WEBAUTHN_GET_CREDENTIALS_OPTIONS,
@@ -61,6 +69,8 @@ struct Api {
     create: Create,
     free_attestation: FreeAttestation,
     get: Get,
+    cancellation_id: CancellationId,
+    cancel: Cancel,
     free_assertion: FreeAssertion,
     list: List,
     free_list: FreeList,
@@ -96,6 +106,8 @@ impl Api {
                 create: resolve!(WebAuthNAuthenticatorMakeCredential, Create),
                 free_attestation: resolve!(WebAuthNFreeCredentialAttestation, FreeAttestation),
                 get: resolve!(WebAuthNAuthenticatorGetAssertion, Get),
+                cancellation_id: resolve!(WebAuthNGetCancellationId, CancellationId),
+                cancel: resolve!(WebAuthNCancelCurrentOperation, Cancel),
                 free_assertion: resolve!(WebAuthNFreeAssertion, FreeAssertion),
                 list: resolve!(WebAuthNGetPlatformCredentialList, List),
                 free_list: resolve!(WebAuthNFreePlatformCredentialList, FreeList),
@@ -106,7 +118,7 @@ impl Api {
 }
 
 fn api() -> Result<&'static Api> {
-    static API: std::sync::OnceLock<Option<Api>> = std::sync::OnceLock::new();
+    static API: OnceLock<Option<Api>> = OnceLock::new();
     API.get_or_init(Api::load).as_ref().ok_or_else(unavailable)
 }
 
@@ -142,15 +154,69 @@ fn work_area(parent: HWND) -> Result<RECT> {
     }
 }
 
+// Only the UI thread touches the dialog HWND. A cancelled worker can outlive it.
+pub(crate) struct Verification {
+    area: RECT,
+    deadline: Instant,
+    cancelled: AtomicBool,
+    id: OnceLock<GUID>,
+}
+
+impl Verification {
+    pub(crate) fn new(dialog: HWND, deadline: Instant) -> Result<Self> {
+        // Measure in the same coordinate space as the worker's invisible window.
+        let previous =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let area = work_area(dialog);
+        if !previous.is_null() {
+            unsafe {
+                SetThreadDpiAwarenessContext(previous);
+            }
+        }
+        Ok(Self {
+            area: area?,
+            deadline,
+            cancelled: AtomicBool::new(false),
+            id: OnceLock::new(),
+        })
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Some(id) = self.id.get() {
+            if let Ok(api) = api() {
+                // Best effort. The dialog never consumes a late result.
+                unsafe {
+                    (api.cancel)(id);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn remaining_ms(&self) -> Result<u32> {
+        if self.cancelled.load(Ordering::SeqCst) {
+            return Err(cancelled());
+        }
+        let ms = self
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis();
+        if ms == 0 {
+            return Err(crate::prompt::timeout());
+        }
+        Ok(ms.min(TIMEOUT_MS as u128) as u32)
+    }
+}
+
 // WebAuthn centers its own dialogs over the supplied HWND. Give it an
 // invisible owner covering the work area, without moving the user's windows.
-struct HelloOwner {
-    hwnd: HWND,
+pub(super) struct HelloOwner {
+    pub(super) hwnd: HWND,
     previous_dpi: DPI_AWARENESS_CONTEXT,
 }
 
 impl HelloOwner {
-    fn new(parent: usize) -> Result<Self> {
+    pub(super) fn new(request: Option<&Verification>) -> Result<Self> {
         unsafe {
             let mut owner = Self {
                 hwnd: null_mut(),
@@ -158,7 +224,10 @@ impl HelloOwner {
                     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
                 ),
             };
-            let area = work_area(parent as HWND)?;
+            let area = match request {
+                Some(request) => request.area,
+                None => work_area(null_mut())?,
+            };
             owner.hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 w!("STATIC"),
@@ -168,7 +237,7 @@ impl HelloOwner {
                 area.top,
                 area.right - area.left,
                 area.bottom - area.top,
-                parent as HWND,
+                null_mut(),
                 null_mut(),
                 null_mut(),
                 std::ptr::null(),
@@ -311,7 +380,7 @@ fn create(account: &str) -> Result<Vec<u8>> {
         checked(
             "registration",
             (api.create)(
-                HelloOwner::new(0)?.hwnd,
+                HelloOwner::new(None)?.hwnd,
                 &rp,
                 &user,
                 &params,
@@ -337,10 +406,7 @@ fn create(account: &str) -> Result<Vec<u8>> {
                 );
                 ensure_verified(data, a.dwUsedTransport)
             };
-            if let Err(err) = verified {
-                remove(id)?;
-                return Err(err);
-            }
+            verified.map_err(|err| rollback_error(err, remove(id)))?;
             Ok(id.to_vec())
         })();
         (api.free_attestation)(raw);
@@ -348,7 +414,7 @@ fn create(account: &str) -> Result<Vec<u8>> {
     }
 }
 
-fn derive(id: &[u8], account: &str, parent: usize) -> Result<Zeroizing<[u8; 32]>> {
+fn derive(id: &[u8], account: &str, request: Option<&Verification>) -> Result<Zeroizing<[u8; 32]>> {
     let api = api()?;
     let mut cred = WEBAUTHN_CREDENTIAL {
         dwVersion: 1,
@@ -367,7 +433,7 @@ fn derive(id: &[u8], account: &str, parent: usize) -> Result<Zeroizing<[u8; 32]>
         pGlobalHmacSalt: &mut salt,
         ..Default::default()
     };
-    let options = WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS {
+    let mut options = WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS {
         dwVersion: 6,
         dwTimeoutMilliseconds: TIMEOUT_MS,
         CredentialList: WEBAUTHN_CREDENTIALS {
@@ -381,11 +447,19 @@ fn derive(id: &[u8], account: &str, parent: usize) -> Result<Zeroizing<[u8; 32]>
     };
     let mut json = client_data("webauthn.get")?;
     let mut raw = null_mut();
+    let owner = HelloOwner::new(request)?;
+    let mut id_for_cancel = GUID::default();
     unsafe {
+        if let Some(request) = request {
+            checked("cancellation ID", (api.cancellation_id)(&mut id_for_cancel))?;
+            request.id.set(id_for_cancel).map_err(|_| unavailable())?;
+            options.pCancellationId = &mut id_for_cancel;
+            options.dwTimeoutMilliseconds = request.remaining_ms()?;
+        }
         checked(
             "verification",
             (api.get)(
-                HelloOwner::new(parent)?.hwnd,
+                owner.hwnd,
                 wide(RP).as_ptr(),
                 &client(&mut json),
                 &options,
@@ -443,7 +517,7 @@ pub(super) fn supported() -> bool {
 
 // Obtain credential IDs only from the platform for our RP and vault. A value
 // in Credential Manager must never control deletion of an unrelated passkey.
-fn find(account: &str) -> Result<Option<Vec<u8>>> {
+fn credential_ids(account: &str) -> Result<Vec<Vec<u8>>> {
     let api = api()?;
     let rp = wide(RP);
     let options = WEBAUTHN_GET_CREDENTIALS_OPTIONS {
@@ -455,40 +529,52 @@ fn find(account: &str) -> Result<Option<Vec<u8>>> {
     unsafe {
         checked("local credential lookup", (api.list)(&options, &mut raw))?;
         let list = raw.as_ref().ok_or_else(unavailable)?;
-        let result = (|| {
-            for i in 0..list.cCredentialDetails as usize {
-                let Some(item) = (*list.ppCredentialDetails.add(i)).as_ref() else {
-                    continue;
-                };
-                let Some(user) = item.pUserInformation.as_ref() else {
-                    continue;
-                };
-                let Some(origin) = item.pRpInformation.as_ref() else {
-                    continue;
-                };
-                if origin.pwszId.is_null()
-                    || user.pbId.is_null()
-                    || item.pbCredentialID.is_null()
-                    || std::slice::from_raw_parts(origin.pwszId, lstrlenW(origin.pwszId) as usize)
-                        != &rp[..rp.len() - 1]
-                    || std::slice::from_raw_parts(user.pbId, user.cbId as usize)
-                        != account.as_bytes()
-                {
-                    continue;
-                }
-                if !(1..=1024).contains(&item.cbCredentialID) {
-                    return Err(unavailable());
-                }
-                return Ok(Some(
-                    std::slice::from_raw_parts(item.pbCredentialID, item.cbCredentialID as usize)
-                        .to_vec(),
-                ));
-            }
-            Ok(None)
-        })();
+        let result = matching_ids(list, &rp[..rp.len() - 1], account);
         (api.free_list)(raw);
         result
     }
+}
+
+// All pointers must remain valid until the platform list is freed.
+unsafe fn matching_ids(
+    list: &WEBAUTHN_CREDENTIAL_DETAILS_LIST,
+    rp: &[u16],
+    account: &str,
+) -> Result<Vec<Vec<u8>>> {
+    let mut ids = Vec::new();
+    if list.cCredentialDetails != 0 && list.ppCredentialDetails.is_null() {
+        return Err(unavailable());
+    }
+    for i in 0..list.cCredentialDetails as usize {
+        let item = (*list.ppCredentialDetails.add(i))
+            .as_ref()
+            .ok_or_else(unavailable)?;
+        let origin = item.pRpInformation.as_ref().ok_or_else(unavailable)?;
+        if origin.pwszId.is_null() {
+            return Err(unavailable());
+        }
+        if std::slice::from_raw_parts(origin.pwszId, lstrlenW(origin.pwszId) as usize) != rp {
+            continue;
+        }
+        let user = item.pUserInformation.as_ref().ok_or_else(unavailable)?;
+        if user.pbId.is_null() {
+            return Err(unavailable());
+        }
+        if user.cbId as usize != account.len()
+            || std::slice::from_raw_parts(user.pbId, account.len()) != account.as_bytes()
+        {
+            continue;
+        }
+        if item.pbCredentialID.is_null() || !(1..=1024).contains(&item.cbCredentialID) {
+            return Err(unavailable());
+        }
+        ids.push(
+            std::slice::from_raw_parts(item.pbCredentialID, item.cbCredentialID as usize).to_vec(),
+        );
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
 }
 
 // Keep the encrypted record length independent of the passphrase length.
@@ -526,7 +612,7 @@ fn unwrap_password(key: &[u8; 32], account: &str, record: &[u8]) -> Result<Zeroi
 }
 
 pub(super) fn enroll(account: &str, password: &str) -> Result<()> {
-    if find(account)?.is_some() {
+    if !credential_ids(account)?.is_empty() {
         return Err(AppError::new(
             "device_unavailable",
             "This vault has an allkey passkey. Run allkey device revoke before enrolling again.",
@@ -534,37 +620,53 @@ pub(super) fn enroll(account: &str, password: &str) -> Result<()> {
     }
     let id = create(account)?;
     let result = (|| {
-        if find(account)?.as_deref() != Some(id.as_slice()) {
+        if credential_ids(account)? != std::slice::from_ref(&id) {
             return Err(AppError::new(
                 "device_unavailable",
                 "The new passkey is unavailable in local Windows Hello.",
             ));
         }
-        let key = derive(&id, account, 0)?;
+        let key = derive(&id, account, None)?;
         let mut record = wrap(&key, account, password)?;
         if unwrap_password(&key, account, &record)?.as_str() != password {
             return Err(unavailable());
         }
         write(target(account), &mut record)
     })();
-    if result.is_err() {
-        remove(&id)?;
-    }
-    result
+    result.map_err(|err| rollback_error(err, remove(&id)))
 }
 
-pub(super) fn unlock(account: &str, record: &[u8], parent: usize) -> Result<Zeroizing<String>> {
-    let id = find(account)?.ok_or_else(unavailable)?;
-    let key = derive(&id, account, parent)?;
+pub(super) fn unlock(
+    account: &str,
+    record: &[u8],
+    request: Option<&Verification>,
+) -> Result<Zeroizing<String>> {
+    let ids = credential_ids(account)?;
+    let [id] = ids.as_slice() else {
+        return Err(AppError::new(
+            "device_unavailable",
+            "Expected one local passkey for this vault. Revoke and re-enroll with the master passphrase.",
+        ));
+    };
+    let key = derive(id, account, request)?;
     unwrap_password(&key, account, record)
 }
 
 pub(super) fn revoke(account: &str) -> Result<bool> {
-    if let Some(id) = find(account)? {
-        remove(&id)?;
-        return Ok(true);
+    remove_all(&credential_ids(account)?, remove)
+}
+
+fn remove_all(ids: &[Vec<u8>], mut delete: impl FnMut(&[u8]) -> Result<()>) -> Result<bool> {
+    let mut failure = None;
+    for id in ids {
+        if let Err(err) = delete(id) {
+            if err.code == "prompt_cancelled" {
+                return Err(err);
+            }
+            failure.get_or_insert(err);
+        }
     }
-    Ok(false)
+    failure.map_or(Ok(!ids.is_empty()), Err)
 }
 
 #[cfg(test)]
@@ -579,7 +681,7 @@ mod tests {
         };
         unsafe {
             let before = GetThreadDpiAwarenessContext();
-            let owner = HelloOwner::new(0).unwrap();
+            let owner = HelloOwner::new(None).unwrap();
             let hwnd = owner.hwnd;
             assert_eq!(IsWindowVisible(hwnd), 0);
             let area = work_area(std::ptr::null_mut()).unwrap();
@@ -596,6 +698,117 @@ mod tests {
                 0
             );
         }
+    }
+
+    #[test]
+    fn hello_worker_survives_dialog_close_without_inheriting_the_handle() {
+        use windows_sys::Win32::UI::HiDpi::{
+            AreDpiAwarenessContextsEqual, GetThreadDpiAwarenessContext,
+            DPI_AWARENESS_CONTEXT_UNAWARE,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindow, GW_OWNER};
+        let dialog = HelloOwner::new(None).unwrap();
+        let previous = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE) };
+        let before = unsafe { GetThreadDpiAwarenessContext() };
+        let request = Verification::new(
+            dialog.hwnd,
+            Instant::now() + std::time::Duration::from_secs(60),
+        )
+        .unwrap();
+        unsafe {
+            assert_ne!(
+                AreDpiAwarenessContextsEqual(before, GetThreadDpiAwarenessContext()),
+                0
+            );
+            if !previous.is_null() {
+                SetThreadDpiAwarenessContext(previous);
+            }
+        }
+        drop(dialog);
+        std::thread::spawn(move || {
+            let owner = HelloOwner::new(Some(&request)).unwrap();
+            assert!(unsafe { GetWindow(owner.hwnd, GW_OWNER) }.is_null());
+            assert!(request.remaining_ms().unwrap() <= TIMEOUT_MS);
+            request.cancel();
+            assert_eq!(request.remaining_ms().unwrap_err().code, "prompt_cancelled");
+            let expired = Verification::new(owner.hwnd, Instant::now()).unwrap();
+            assert_eq!(expired.remaining_ms().unwrap_err().code, "prompt_timeout");
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn credential_list_is_checked_and_scoped_to_rp_and_account() {
+        let rp = wide(RP);
+        let ids = |list: &WEBAUTHN_CREDENTIAL_DETAILS_LIST| unsafe {
+            matching_ids(list, &rp[..rp.len() - 1], "vault-a")
+        };
+        let mut list = WEBAUTHN_CREDENTIAL_DETAILS_LIST::default();
+        assert!(ids(&list).unwrap().is_empty());
+        list.cCredentialDetails = 1;
+        assert!(ids(&list).is_err());
+        let mut origin = WEBAUTHN_RP_ENTITY_INFORMATION {
+            pwszId: rp.as_ptr(),
+            ..Default::default()
+        };
+        let mut other = WEBAUTHN_RP_ENTITY_INFORMATION {
+            pwszId: w!("other.localhost"),
+            ..Default::default()
+        };
+        let user = |id: &'static [u8]| WEBAUTHN_USER_ENTITY_INFORMATION {
+            cbId: id.len() as u32,
+            pbId: id.as_ptr().cast_mut(),
+            ..Default::default()
+        };
+        let mut a = user(b"vault-a");
+        let mut b = user(b"vault-b");
+        let item = |id: &'static [u8; 1], rp: *mut _, user: *mut _| WEBAUTHN_CREDENTIAL_DETAILS {
+            pRpInformation: rp,
+            pUserInformation: user,
+            cbCredentialID: 1,
+            pbCredentialID: id.as_ptr().cast_mut(),
+            ..Default::default()
+        };
+        let mut entries = [
+            item(b"0", &raw mut origin, &raw mut a),
+            item(b"1", &raw mut origin, &raw mut b),
+            item(b"2", &raw mut other, &raw mut a),
+            item(b"3", &raw mut origin, &raw mut a),
+            item(b"0", &raw mut origin, &raw mut a),
+        ];
+        let mut pointers = entries.each_mut().map(std::ptr::from_mut);
+        list.ppCredentialDetails = pointers.as_mut_ptr();
+        list.cCredentialDetails = pointers.len() as u32;
+        assert_eq!(ids(&list).unwrap(), [b"0".to_vec(), b"3".to_vec()]);
+        unsafe {
+            (*pointers[0]).pbCredentialID = null_mut();
+        }
+        assert!(ids(&list).is_err());
+    }
+
+    #[test]
+    fn revoke_continues_after_failure_but_stops_on_cancellation() {
+        let ids = [vec![1], vec![2]];
+        let mut seen = Vec::new();
+        let result = remove_all(&ids, |id| {
+            seen.push(id[0]);
+            if id == [1] {
+                Err(unavailable())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_err());
+        assert_eq!(seen, [1, 2]);
+        seen.clear();
+        let result = remove_all(&ids, |id| {
+            seen.push(id[0]);
+            Err(cancelled())
+        });
+        assert_eq!(result.unwrap_err().code, "prompt_cancelled");
+        assert_eq!(seen, [1]);
+        assert!(!remove_all(&[], |_| unreachable!()).unwrap());
     }
 
     #[test]

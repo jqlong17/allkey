@@ -86,12 +86,16 @@ pub(crate) fn unlock(path: &Path, reason: &str) -> Result<Zeroizing<String>> {
 }
 
 #[cfg(windows)]
+pub(crate) use native::Verification;
+
+#[cfg(windows)]
 pub(crate) fn unlock_for_window(
     path: &Path,
     reason: &str,
-    hwnd: usize,
+    request: &Verification,
 ) -> Result<Zeroizing<String>> {
-    native::unlock_for_window(&vault_account_id(path), reason, hwnd)
+    request.remaining_ms()?;
+    native::unlock_for_window(&vault_account_id(path), reason, Some(request))
 }
 
 #[test]

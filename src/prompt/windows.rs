@@ -1,5 +1,7 @@
 use super::*;
+use crate::device::Verification;
 use std::ptr::{null, null_mut};
+use std::sync::Arc;
 use windows_sys::{
     core::w,
     Win32::{
@@ -34,6 +36,7 @@ struct Dialog {
     remember: bool,
     use_device: bool,
     deadline: Instant,
+    request: Option<Arc<Verification>>,
     verification: Option<std::thread::JoinHandle<Result<Zeroizing<String>>>>,
 }
 
@@ -118,9 +121,9 @@ pub(super) fn ask(
         remember: false,
         use_device: enrolled,
         deadline,
+        request: None,
         verification: None,
     };
-    // DialogBox pumps messages while Hello uses this window as its parent.
     let response = unsafe {
         DialogBoxIndirectParamW(
             null_mut(),
@@ -153,6 +156,20 @@ pub(super) fn ask(
 
 unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Dialog;
+    if msg == WM_DESTROY {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        KillTimer(hwnd, 1);
+        KillTimer(hwnd, 2);
+        SetDlgItemTextW(hwnd, PASSWORD, w!(""));
+        if let Some(dialog) = ptr.as_ref() {
+            if let (Some(request), Some(worker)) = (&dialog.request, &dialog.verification) {
+                if !worker.is_finished() {
+                    request.cancel();
+                }
+            }
+        }
+        return 1;
+    }
     if msg != WM_INITDIALOG && ptr.is_null() {
         return 0;
     }
@@ -274,19 +291,18 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             if dialog.use_device {
                 let reason = device_reason(&dialog.description, dialog.remember);
                 let path = dialog.vault.clone();
-                let parent = hwnd as usize;
-                let deadline = dialog.deadline;
+                let Ok(request) = Verification::new(hwnd, dialog.deadline) else {
+                    EndDialog(hwnd, -1);
+                    return 1;
+                };
+                let request = Arc::new(request);
+                dialog.request = Some(request.clone());
                 if SetTimer(hwnd, 2, 50, None) == 0 {
                     EndDialog(hwnd, -1);
                     return 1;
                 }
                 dialog.verification = std::thread::Builder::new()
-                    .spawn(move || {
-                        if Instant::now() >= deadline {
-                            return Err(timeout());
-                        }
-                        crate::device::unlock_for_window(&path, &reason, parent)
-                    })
+                    .spawn(move || crate::device::unlock_for_window(&path, &reason, &request))
                     .ok();
                 if dialog.verification.is_none() {
                     EndDialog(hwnd, -1);
@@ -303,14 +319,59 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     dialog.input.len() as i32,
                 );
                 dialog.input.truncate(n as usize);
-                SetDlgItemTextW(hwnd, PASSWORD, w!(""));
                 EndDialog(hwnd, IDOK as isize);
             }
         }
-        WM_COMMAND if wp == IDCANCEL as usize => {
+        WM_CLOSE | WM_COMMAND if msg == WM_CLOSE || wp == IDCANCEL as usize => {
             EndDialog(hwnd, IDCANCEL as isize);
         }
         _ => return 0,
     }
     1
+}
+
+#[test]
+fn teardown_empties_the_password_control_and_kills_both_timers() {
+    unsafe {
+        let hwnd = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            100,
+            50,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null(),
+        );
+        assert!(!hwnd.is_null());
+        let edit = CreateWindowExW(
+            0,
+            w!("EDIT"),
+            w!("synthetic"),
+            WS_CHILD | ES_PASSWORD as u32,
+            0,
+            0,
+            80,
+            20,
+            hwnd,
+            PASSWORD as HMENU,
+            null_mut(),
+            null(),
+        );
+        assert!(!edit.is_null());
+        assert_ne!(GetWindowTextLengthW(edit), 0);
+        for id in [1, 2] {
+            assert_ne!(SetTimer(hwnd, id, 60000, None), 0);
+        }
+        dialog_proc(hwnd, WM_DESTROY, 0, 0);
+        assert_eq!(GetWindowTextLengthW(edit), 0);
+        for id in [1, 2] {
+            assert_eq!(KillTimer(hwnd, id), 0);
+        }
+        DestroyWindow(hwnd);
+    }
 }

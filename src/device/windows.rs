@@ -2,6 +2,7 @@ use super::*;
 #[path = "webauthn.rs"]
 mod webauthn;
 use std::ptr::{from_ref, null_mut};
+pub(crate) use webauthn::Verification;
 use windows_sys::{
     core::{w, PCWSTR},
     Win32::{
@@ -143,20 +144,23 @@ impl Handle {
         &self,
         ciphertext: &[u8; BLOCK],
         reason: &str,
-        parent: usize,
+        request: Option<&Verification>,
     ) -> Result<Zeroizing<String>> {
         self.verify_policy()?;
         let reason = wide(reason);
         self.set(NCRYPT_PIN_CACHE_IS_GESTURE_REQUIRED_PROPERTY, 1)?;
         let mut plain = Zeroizing::new([0; BLOCK]);
         let mut size = 0;
+        let owner = request
+            .map(|r| webauthn::HelloOwner::new(Some(r)))
+            .transpose()?;
         unsafe {
-            if parent != 0 {
+            if let Some(owner) = &owner {
                 check(NCryptSetProperty(
                     self.0,
                     NCRYPT_WINDOW_HANDLE_PROPERTY,
-                    from_ref(&parent).cast(),
-                    size_of::<usize>() as u32,
+                    from_ref(&owner.hwnd).cast(),
+                    size_of_val(&owner.hwnd) as u32,
                     0,
                 ))?;
             }
@@ -167,6 +171,9 @@ impl Handle {
                 (reason.len() * 2) as u32,
                 0,
             ))?;
+            if let Some(request) = request {
+                request.remaining_ms()?;
+            }
             check(NCryptDecrypt(
                 self.0,
                 ciphertext.as_ptr(),
@@ -199,7 +206,7 @@ fn read(name: &[u16]) -> Result<Option<Vec<u8>>> {
                 Err(unavailable())
             };
         }
-        let record = &*raw;
+        let record = raw.as_ref().ok_or_else(unavailable)?;
         let result = if record.CredentialBlobSize == 0 || record.CredentialBlob.is_null() {
             Err(unavailable())
         } else {
@@ -248,11 +255,16 @@ pub(super) fn enroll(account: &str, password: &str) -> Result<()> {
     key.set(NCRYPT_KEY_USAGE_PROPERTY, NCRYPT_ALLOW_DECRYPT_FLAG)?;
     key.set(CACHE_TYPE, AUTH_MANDATORY)?;
     check(unsafe { NCryptFinalizeKey(key.0, 0) })?;
-    let result = seal(account, &key, password);
-    if result.is_err() {
-        key.delete()?;
+    seal(account, &key, password).map_err(|err| rollback_error(err, key.delete()))
+}
+
+fn rollback_error(mut cause: AppError, cleanup: Result<()>) -> AppError {
+    if cleanup.is_err() {
+        cause
+            .message
+            .push_str(" Cleanup also failed. Run allkey device revoke before retrying.");
     }
-    result
+    cause
 }
 
 fn seal(account: &str, key: &Handle, password: &str) -> Result<()> {
@@ -276,7 +288,7 @@ fn seal(account: &str, key: &Handle, password: &str) -> Result<()> {
             .decrypt(
                 &ciphertext,
                 "Enable device unlock for this allkey vault until revoked",
-                0,
+                None,
             )?
             .as_str()
             != password
@@ -304,16 +316,16 @@ fn write(mut name: Vec<u16>, ciphertext: &mut [u8]) -> Result<()> {
 pub(super) fn unlock(account: &str, reason: &str) -> Result<Zeroizing<String>> {
     // WebAuthn cannot show our reason. GUI requests already have a summary.
     eprintln!("{reason}");
-    unlock_for_window(account, reason, 0)
+    unlock_for_window(account, reason, None)
 }
 
 pub(super) fn unlock_for_window(
     account: &str,
     reason: &str,
-    parent: usize,
+    request: Option<&Verification>,
 ) -> Result<Zeroizing<String>> {
     if let Some(record) = read(&webauthn::target(account))? {
-        return webauthn::unlock(account, &record, parent);
+        return webauthn::unlock(account, &record, request);
     }
     let ciphertext = read(&target(account))?.ok_or_else(unavailable)?;
     let provider = Handle::provider()?;
@@ -326,34 +338,102 @@ pub(super) fn unlock_for_window(
             .try_into()
             .map_err(|_| unavailable())?,
         reason,
-        parent,
+        request,
     )
 }
 
 pub(super) fn revoke(account: &str) -> Result<()> {
-    let name = webauthn::target(account);
-    if read(&name)?.is_some() {
-        webauthn::revoke(account)?;
-        return delete(&name);
+    let modern = finish_passkey_revoke(
+        webauthn::supported().then(|| webauthn::revoke(account)),
+        || delete(&webauthn::target(account)),
+    );
+    if matches!(&modern, Err(e) if e.code == "prompt_cancelled") {
+        return modern.map(drop);
     }
-    // Clean up an interrupted enrollment even if no ciphertext was saved.
-    if read(&target(account))?.is_none() && webauthn::supported() && webauthn::revoke(account)? {
-        return Ok(());
+    let legacy = target(account);
+    // A WebAuthn-only machine may not have the legacy provider.
+    if !matches!(modern, Ok(false)) && matches!(read(&legacy), Ok(None)) {
+        return modern.map(drop);
     }
-    let provider = Handle::provider()?;
-    if let Some(key) = provider.open(&key_name(account)?)? {
-        key.delete()?;
+    // Also recover interrupted legacy enrollment with a key but no record.
+    let key: Result<()> = (|| {
+        if let Some(key) = Handle::provider()?.open(&key_name(account)?)? {
+            key.delete()?;
+        }
+        Ok(())
+    })();
+    if matches!(&key, Err(e) if e.code == "prompt_cancelled") {
+        return key;
     }
-    delete(&target(account))
+    let record = delete(&legacy);
+    modern.and(key).and(record).map(drop)
 }
 
-fn delete(name: &[u16]) -> Result<()> {
+fn finish_passkey_revoke(
+    passkeys: Option<Result<bool>>,
+    delete_record: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
+    let failure = match passkeys {
+        Some(Ok(removed)) => return Ok(delete_record()? || removed),
+        Some(Err(err)) if err.code == "prompt_cancelled" => return Err(err),
+        Some(Err(err)) => Some(err),
+        None => None,
+    };
+    match delete_record() {
+        Ok(true) => {
+            let reason =
+                failure.map_or_else(|| "WebAuthn is unavailable.".to_string(), |e| e.message);
+            Err(AppError::new(
+                "device_revocation_incomplete",
+                format!("Local record removed. {reason} Retry allkey device revoke to remove remaining passkeys."),
+            ))
+        }
+        Ok(false) => failure.map_or(Ok(false), Err),
+        Err(record) => Err(failure.map_or(record, |mut err| {
+            err.message.push_str(" Local record removal also failed.");
+            err
+        })),
+    }
+}
+
+// Delete by our exact target name even when the record is empty or corrupt.
+fn delete(name: &[u16]) -> Result<bool> {
     unsafe {
-        if CredDeleteW(name.as_ptr(), CRED_TYPE_GENERIC, 0) == 0
-            && GetLastError() != ERROR_NOT_FOUND
-        {
-            return Err(unavailable());
+        if CredDeleteW(name.as_ptr(), CRED_TYPE_GENERIC, 0) != 0 {
+            Ok(true)
+        } else if GetLastError() == ERROR_NOT_FOUND {
+            Ok(false)
+        } else {
+            Err(unavailable())
         }
     }
-    Ok(())
+}
+
+#[test]
+fn rollback_preserves_the_enrollment_error() {
+    let original = cancelled();
+    let message = original.message.clone();
+    let err = rollback_error(original, Err(unavailable()));
+    assert_eq!(err.code, "prompt_cancelled");
+    assert!(err.message.starts_with(&message) && err.message.contains("Cleanup also failed"));
+    assert_eq!(rollback_error(cancelled(), Ok(())).message, message);
+}
+
+#[test]
+fn passkey_revoke_cleans_local_records_except_on_user_cancellation() {
+    let failed = || Some(Err(AppError::new("device_unavailable", "Lookup failed.")));
+    let err = finish_passkey_revoke(failed(), || Ok(true)).unwrap_err();
+    assert_eq!(err.code, "device_revocation_incomplete");
+    assert!(err.message.contains("Lookup failed."));
+    let err = finish_passkey_revoke(failed(), || Err(unavailable())).unwrap_err();
+    assert!(err.message.contains("Lookup failed.") && err.message.contains("also failed"));
+    let err = finish_passkey_revoke(Some(Err(cancelled())), || unreachable!()).unwrap_err();
+    assert_eq!(err.code, "prompt_cancelled");
+    assert_eq!(
+        finish_passkey_revoke(None, || Ok(true)).unwrap_err().code,
+        "device_revocation_incomplete"
+    );
+    assert!(!finish_passkey_revoke(None, || Ok(false)).unwrap());
+    assert!(finish_passkey_revoke(Some(Ok(false)), || Ok(true)).unwrap());
+    assert!(finish_passkey_revoke(Some(Ok(true)), || Ok(false)).unwrap());
 }

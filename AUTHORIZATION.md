@@ -24,7 +24,7 @@ allkey run --prompt auto -k GITHUB_TOKEN -- gh repo list
 2. 在支持的 Mac 或 Windows 电脑上，`enroll` 要求重新隐藏输入主密码。allkey 先验证能打开保险库，再用系统验证试解封，成功后才保存绑定。已有会话和环境变量都不能替代这一步。
 3. 若已有有效会话，示例中的 `run` 会直接执行。想立即体验验证流程，先确认其他任务不再需要本次会话，再执行 `allkey lock`。新建保险库可用 `allkey init --no-unlock` 跳过自动解锁。
 
-**Windows Hello**　创建通行密钥时，选择此 Windows 设备，并完成随后的验证。系统显示的 `allkey.localhost` 是本地标识，allkey 不会访问这个网址。只接受当前设备上不可备份的通行密钥。若系统没有返回 PRF 结果，绑定会失败。撤销时 Windows 可能要求确认删除通行密钥。
+**Windows Hello**　创建通行密钥时，选择此 Windows 设备，并完成随后的验证。系统显示的 `allkey.localhost` 是本地标识，allkey 不会访问这个网址。只接受当前设备上不可备份的通行密钥。若系统没有返回 PRF 结果，绑定会失败。撤销时 Windows 可能逐枚要求确认删除本机上属于该保险库的通行密钥。若存在多枚，解锁会拒绝猜选。请先确认掌握主密码，再撤销并重新绑定。若收到 `device_revocation_incomplete`，说明凭据管理器的本机记录已移除，但通行密钥可能仍有残留。请排除 WebAuthn 故障后，在同一台机器上对同一 `--vault` 路径重试 `device revoke`。取消或超时会丢弃验证结果，旧版 RSA 提供程序的系统窗口可能仍需手动关闭。
 
 不绑定也能一直使用主密码。请保管好主密码，换机、恢复或设备密钥失效时仍然需要它。同步的 `.age` 文件格式不变，绑定不会随文件迁移。
 
@@ -145,7 +145,7 @@ allkey run --prompt auto -k GITHUB_TOKEN -- gh repo list
 2. On a supported Mac or Windows PC, enter the master passphrase again and approve the system request. Enrollment verifies the vault and tests unsealing before saving the binding. A cached session or environment variable cannot authorize enrollment.
 3. If a session is already active, `run` skips the dialog. To try verification immediately, run `allkey lock` once other jobs no longer need that session. For a new vault, `init --no-unlock` skips the initial session.
 
-**Windows Hello**　Choose this Windows device when creating the passkey, then complete the verification prompt. The name `allkey.localhost` is a local identifier. No website is contacted. Enrollment requires a device-bound passkey ineligible for backup and a successful PRF evaluation. Windows may ask you to confirm passkey deletion when revoking.
+**Windows Hello**　Choose this Windows device when creating the passkey, then complete the verification prompt. The name `allkey.localhost` is a local identifier. No website is contacted. Enrollment requires a device-bound passkey ineligible for backup and a successful PRF evaluation. Windows may ask you to confirm each matching local passkey deletion. Unlock refuses ambiguous matches. Confirm you have the master passphrase before revoking and re-enrolling. If you see `device_revocation_incomplete`, the local Credential Manager record was removed but passkeys may remain. Resolve the WebAuthn error on this machine and retry `device revoke` with the same `--vault` path. Cancellation and timeout discard the result. A legacy RSA provider window may still need to be dismissed manually.
 
 Keep the master passphrase for recovery and other machines. Sync transfers the standard age vault. Each device needs its own enrollment.
 
