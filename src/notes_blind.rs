@@ -1369,7 +1369,11 @@ pub fn mask_note_and_create_session_with(
     cleanup_expired_mask_sessions();
 
     // Ensure we have the unlocked passphrase before touching disk.
-    let passphrase = resolve_passphrase(vault_path, allow_prompt)?;
+    let passphrase = if allow_prompt {
+        crate::prompt::resolve_interactive_passphrase(vault_path, "notes mask", source.stdin)?
+    } else {
+        resolve_passphrase(vault_path, false)?
+    };
     let loaded = load_note_for_mask(source, clipboard)?;
     let plain = Zeroizing::new(normalize_note_content(&loaded.content));
     let masked = mask_note_text(&plain);
@@ -1465,7 +1469,11 @@ pub fn commit_note_session(
         }
     }
 
-    let passphrase = resolve_passphrase(vault_path, allow_prompt)?;
+    let passphrase = if allow_prompt {
+        crate::prompt::resolve_interactive_passphrase(vault_path, "notes commit", false)?
+    } else {
+        resolve_passphrase(vault_path, false)?
+    };
     let ciphertext = fs::read(&session_path).map_err(|e| {
         AppError::io(
             &format!("Failed reading mask session {}", session_path.display()),

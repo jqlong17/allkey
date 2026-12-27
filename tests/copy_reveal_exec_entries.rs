@@ -644,6 +644,21 @@ fn test_exec_injects_env_strips_passphrase_unredacted_pid_and_exit_code() {
         assert!(!marker.exists(), "child command must NEVER have started");
     }
 
+    // A GUI default is not an explicit request to approve piped, unredacted execution.
+    fs::write(home.join(".allkey/config.json"), r#"{"prompt":"gui"}"#).unwrap();
+    for flags in [&[][..], &["--non-interactive", "--prompt", "gui"]] {
+        let out = allkey_cmd(&home)
+            .env("CI", "1")
+            .arg("exec")
+            .args(flags)
+            .args(["--all", "--"])
+            .args(&probe_cmd)
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty() && !marker.exists());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("tty_required"));
+    }
+
     // Even `--prompt gui` in non-TTY over SSH/CI cannot reuse the unlocked session cache
     let gui_ssh = allkey_cmd(&home)
         .env("SSH_CONNECTION", "10.0.0.1 55555 10.0.0.2 22")
@@ -654,6 +669,7 @@ fn test_exec_injects_env_strips_passphrase_unredacted_pid_and_exit_code() {
     assert!(!gui_ssh.status.success());
     assert!(String::from_utf8_lossy(&gui_ssh.stderr).contains("vault_locked"));
     assert!(!marker.exists());
+    assert!(allkey_cmd(&home).arg("lock").output().unwrap().status.success());
 }
 
 // =========================================================================
@@ -767,6 +783,7 @@ fn test_copy_and_reveal_production_binary_strict_tty_and_no_env_backdoor() {
     let help = allkey_cmd(&home).arg("--help").output().unwrap();
     assert!(help.status.success());
     assert!(!String::from_utf8_lossy(&help.stdout).contains("__clipboard-clear"));
+    assert!(allkey_cmd(&home).arg("lock").output().unwrap().status.success());
 }
 
 #[test]

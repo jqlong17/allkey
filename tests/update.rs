@@ -20,6 +20,14 @@ use std::thread;
 use std::time::Duration;
 use tempfile::TempDir;
 
+// A concurrent fork can inherit a staged executable's write handle until exec,
+// causing a Linux version check in another test to fail with ETXTBSY.
+#[cfg(target_os = "linux")]
+fn isolate_update_processes() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
+
 struct MockHttpServer {
     base_url: String,
     stop: Arc<AtomicBool>,
@@ -147,6 +155,8 @@ fn test_production_runtime_ignores_test_env_overrides() {
 
 #[test]
 fn test_update_check_and_cargo_channel_delegation() {
+    #[cfg(target_os = "linux")]
+    let _guard = isolate_update_processes();
     let tmp = TempDir::new().unwrap();
     let cargo_home = tmp.path().join("cargo-home");
     let cargo_bin = cargo_home.join("bin");
@@ -208,6 +218,8 @@ fn test_update_check_and_cargo_channel_delegation() {
 
 #[test]
 fn test_update_direct_rejects_missing_and_mismatched_sha256() {
+    #[cfg(target_os = "linux")]
+    let _guard = isolate_update_processes();
     let Ok(platform) = platform_asset_for(std::env::consts::OS, std::env::consts::ARCH) else {
         return;
     };
@@ -292,6 +304,8 @@ fn test_update_direct_rejects_missing_and_mismatched_sha256() {
 fn test_update_direct_e2e_tarball_verify_smoke_and_atomic_swap() {
     use std::os::unix::fs::PermissionsExt;
 
+    #[cfg(target_os = "linux")]
+    let _guard = isolate_update_processes();
     let Ok(platform) = platform_asset_for(std::env::consts::OS, std::env::consts::ARCH) else {
         return;
     };
@@ -383,6 +397,8 @@ fn test_update_direct_e2e_tarball_verify_smoke_and_atomic_swap() {
 fn test_update_direct_rejects_symlink_in_archive_and_substring_version_spoof() {
     use std::os::unix::fs::{symlink, PermissionsExt};
 
+    #[cfg(target_os = "linux")]
+    let _guard = isolate_update_processes();
     let Ok(platform) = platform_asset_for(std::env::consts::OS, std::env::consts::ARCH) else {
         return;
     };
@@ -412,11 +428,11 @@ fn test_update_direct_rejects_symlink_in_archive_and_substring_version_spoof() {
     let sym_bytes = fs::read(&sym_archive).unwrap();
     let sym_hash = sha256_hex(&sym_bytes);
 
-    // Case 2: Archive whose binary prints "allkey 10.9.0" (substring match for "0.9.0")
+    // Case 2: The reported 10.9.1 contains the expected 0.9.1 as a substring.
     let spoof_stage = tmp.path().join("spoof-stage");
     fs::create_dir_all(&spoof_stage).unwrap();
     let spoof_bin = spoof_stage.join(platform.inner_binary);
-    fs::write(&spoof_bin, "#!/bin/sh\necho \"allkey 10.9.0\"\n").unwrap();
+    fs::write(&spoof_bin, "#!/bin/sh\necho \"allkey 10.9.1\"\n").unwrap();
     fs::set_permissions(&spoof_bin, fs::Permissions::from_mode(0o755)).unwrap();
     let spoof_archive = tmp.path().join("spoof.tar.gz");
     assert!(Command::new("tar")
@@ -503,7 +519,7 @@ fn test_update_direct_rejects_symlink_in_archive_and_substring_version_spoof() {
     opts_spoof.version = Some("0.9.1".to_string());
     let err = run_update_with_runtime(&opts_spoof, &rt).unwrap_err();
     assert_eq!(err.code, "command_error");
-    assert!(err.message.contains("smoke check"), "msg: {}", err.message);
+    assert!(err.message.contains("got '10.9.1'"), "msg: {}", err.message);
     assert_eq!(fs::read_to_string(&target_bin).unwrap(), orig_body);
 }
 
@@ -512,6 +528,8 @@ fn test_update_direct_rejects_symlink_in_archive_and_substring_version_spoof() {
 fn test_update_homebrew_channel_delegates_and_guards_cellar() {
     use std::os::unix::fs::{symlink, PermissionsExt};
 
+    #[cfg(target_os = "linux")]
+    let _guard = isolate_update_processes();
     let tmp = TempDir::new().unwrap();
     let prefix = tmp.path().join("opt/homebrew");
     let cellar_v05 = prefix.join("Cellar/allkey/0.5.0/bin");

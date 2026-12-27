@@ -1,7 +1,7 @@
 use crate::error::{AppError, Result};
 use crate::paths::{
-    allkey_dir, atomic_write_secure, backup_if_exists, ensure_dir_secure, expand_tilde,
-    expand_tilde_path, home_dir, load_config, save_config, AllkeyConfig, CloudConfig,
+    allkey_dir, atomic_write_secure, backup_if_exists, configured_vault_path, ensure_dir_secure,
+    expand_tilde, expand_tilde_path, home_dir, load_config, save_config, AllkeyConfig, CloudConfig,
 };
 use crate::session::resolve_passphrase;
 use crate::vault::{load_vault, EntryKind};
@@ -83,6 +83,10 @@ pub fn maybe_auto_sync(local_vault: &Path) -> Option<AutoSyncOutcome> {
     let cfg = load_config();
     let cloud = cfg.cloud?;
     if !cloud.auto_sync {
+        return None;
+    }
+    let bound_vault = configured_vault_path().ok()?;
+    if !paths_equivalent(local_vault, &bound_vault) {
         return None;
     }
     let provider = cloud.provider.clone();
@@ -1876,7 +1880,7 @@ fn clear_webdav_password(url: &str, user: &str) -> Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = clean_command("secret-tool")
+        let _ = clean_command(crate::session::SECRET_TOOL)
             .args(["clear", "service", "allkey-cloud-webdav", "account", &account])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1951,7 +1955,7 @@ fn load_webdav_macos_keychain(account: &str) -> Result<Option<Zeroizing<String>>
 
 #[cfg(target_os = "linux")]
 fn store_webdav_linux_secret_tool(account: &str, password: &str) -> Result<()> {
-    let mut child = clean_command("secret-tool")
+    let mut child = clean_command(crate::session::SECRET_TOOL)
         .args([
             "store",
             "--label=allkey cloud webdav",
@@ -1982,7 +1986,7 @@ fn store_webdav_linux_secret_tool(account: &str, password: &str) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 fn load_webdav_linux_secret_tool(account: &str) -> Result<Option<Zeroizing<String>>> {
-    let out = clean_command("secret-tool")
+    let out = clean_command(crate::session::SECRET_TOOL)
         .args(["lookup", "service", "allkey-cloud-webdav", "account", account])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
