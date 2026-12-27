@@ -1,3 +1,4 @@
+use crate::error::{AppError, Result};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -155,4 +156,19 @@ pub fn infer_preset_for_key(name: &str) -> Option<&'static str> {
         return Some("github");
     }
     None
+}
+
+/// Resolve an explicit `--preset` argument (case-insensitive, allowing built-in presets or `custom`)
+/// or infer a default preset from the entry name when omitted.
+pub fn resolve_preset_arg(explicit: Option<&str>, entry_name: &str) -> Result<Option<String>> {
+    if let Some(p) = explicit {
+        let lower = p.to_ascii_lowercase();
+        if lower == "custom" || find_preset(&lower).is_some() {
+            return Ok(Some(lower));
+        }
+        return Err(AppError::invalid_input(format!(
+            "Unknown preset '{p}'. Valid presets: proxy, vpn, ssh, ai, github, cloudflare, email, pkg, apple-dev, custom"
+        )));
+    }
+    Ok(infer_preset_for_key(entry_name).map(|s| s.to_string()))
 }

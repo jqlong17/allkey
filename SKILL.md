@@ -11,7 +11,7 @@ description: AI-blind secret, API key, SSH, VPN, and dev credential manager (CLI
 
 1. **Never ask the user to paste plaintext API keys, tokens, private keys, or their master passphrase into chat.**
 2. **Never print, echo, `cat`, Base64-encode, Hex-encode, or exfiltrate secret values** inside `allkey run` or any shell command.
-3. **Never invoke `allkey exec`, `allkey copy`, or `allkey reveal`** — those commands are strictly for trusted human local terminals (and non-TTY `allkey exec` intentionally blocks reusing unlocked sessions with `tty_required`). AI agents must **always** use `allkey run` (with real-time output redaction).
+3. **Never invoke `allkey exec`, `allkey copy`, `allkey reveal`, or `allkey ui`** — those commands are strictly for trusted human local terminals (and non-TTY calls intentionally fail closed with `tty_required`). AI agents must **always** use `allkey run` (with real-time output redaction).
 4. **Never write raw secrets into repository files, logs, or unencrypted `.env` files.**
 5. **Never attempt to bypass interactive terminal confirmation** when restoring local config files (`allkey apply`).
 6. Leave `allkey recovery` to the human in their own trusted terminal. Never capture a recovery code or run recovery through an agent-controlled terminal.
@@ -51,7 +51,7 @@ Whenever a task requires an API key, cloud token, or deployment credential, insp
   ```
   Once they confirm it is stored, re-run `allkey list --json` / `allkey_list` and continue.
 
-- **If the human wants to inspect or copy a secret themselves**: guide them to run `allkey copy <NAME>` (clipboard + 30s verified auto-clear) or `allkey reveal <NAME>` in their own local interactive terminal, or `allkey exec` for trusted human-run interactive apps/daemons. Never run `copy`, `reveal`, or `exec` from an AI agent.
+- **If the human wants to inspect, copy, or visually manage secrets themselves**: guide them to run `allkey ui` (human-only local `127.0.0.1` web console, starts locked by default, with zero-plaintext browsing, 30s clipboard auto-clear, and re-auth reveal), `allkey copy <NAME>`, or `allkey reveal <NAME>` in their own local interactive terminal, or `allkey exec` for trusted human-run interactive apps/daemons. Never launch or call `ui`, `copy`, `reveal`, or `exec` from an AI agent.
 
 ---
 

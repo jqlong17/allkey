@@ -312,9 +312,11 @@ allkey run --prompt auto -k GITHUB_TOKEN -- gh repo list
 | `allkey_notes_mask` | 本地抽芯脱敏，返回只含 `__SECRET_N__` 的填空骨架（15 分钟 TTL 加密会话） |
 | `allkey_notes_commit` | 接收 AI 命名与分类映射，本机内存回填明文入库并立即销毁临时会话 |
 
-> 安全红线：`allkey copy`、`allkey reveal`、`allkey exec` 与 `allkey show` 均**绝不暴露**给原生 MCP 服务。
+> 安全红线：`allkey copy`、`allkey reveal`、`allkey exec`、`allkey show` 与 `allkey ui` 均**绝不暴露**给原生 MCP 服务。
 
-#### 人类专属：`allkey copy` / `allkey reveal`、`allkey exec` 与非敏感资料条目
+#### 人类专属：`allkey ui` 本地可视化管理台、`allkey copy` / `allkey reveal`、`allkey exec` 与非敏感资料条目
+
+- **人类本地可视化管理台（`allkey ui [--no-open] [--idle-timeout 600]`）**：面向人类桌面使用的单文件嵌入式本地 Web 管理台（零外部字体/CDN、零常驻后台守护进程）。仅绑定 `127.0.0.1` 随机高端口，强制三流真 TTY 启动（拦截非 TTY、SSH 与 CI），默认始终以锁屏态启动（不静默复用 CLI 解锁缓存），使用一次性 URL Fragment 令牌兑换绑定随机每会话 `Path` 的 `HttpOnly; SameSite=Strict` Cookie + `X-Allkey-Token` 双重鉴权（退出时主动清 Cookie）、每请求动态 CSP Nonce、严格 `Host`/`Origin`/`Sec-Fetch-Site` 防 DNS Rebinding 与 CSRF；列表与搜索全程零明文，复制密码直写系统剪贴板并 30 秒自动校验清空，查看明文强制现场重输主密码并 15 秒自动隐藏（切出标签页立刻清零），空闲超时或点击「退出」立即清零内存并退出进程。**AI Agent 严禁拉起或调用 `allkey ui`**。
 
 - **人类亲手取密（`allkey copy` / `allkey reveal`）**：仅限本机真实交互终端（强制 `stdin` / `stdout` / `stderr` 三流同时为 TTY），每次均强制现场重新隐藏输入主密码（严格忽略 `ALLKEY_PASSPHRASE` 与已有解锁会话，且不写入缓存；提示语输出至 `stderr`，`copy` 严格零 `stdout`）。`allkey copy <NAME> [--ttl 30]` 将密钥写入系统剪贴板（远程 SSH 会话会被拦截以防写入远端桌面剪贴板）并拉起独立后台计时器（`1..=300` 秒），到期前校验加盐 SHA-256——仅当剪贴板内容仍未变更时自动清空，绝不误删你后续复制的内容；`allkey reveal <NAME>` 输出告警后在终端一次性打印明文（允许在交互式 SSH 终端中使用）。AI 与管道/重定向调用会被 `tty_required` 硬拦截。
 - **人类受信任长驻/交互进程（`allkey exec`）**：与 `allkey run` 共享 `-k` / `--preset` / `--all` / `--prompt` / `--non-interactive` 语义，但**不做输出打码且直接继承终端 stdio**（Unix 原生 `exec` 进程替换、PID 不变、零伴随进程；Windows 直接启动并等待退出码），启动前立即 `drop` 无关密钥并剥离 `ALLKEY_PASSPHRASE`。**非 TTY 管道防提权护栏**：在非真实三流 TTY 且未显式提供 `ALLKEY_PASSPHRASE` 的管道环境中，`exec` **严禁复用已解锁会话缓存**——默认直接以 `tty_required` 拒绝（防止管道 AI Agent 绕过 `run` 脱敏防线）；仅当在本地桌面显式传 `--prompt gui` 经真人弹窗现场确认时才放行。**AI Agent 严禁调用 `allkey exec`、`allkey copy` 或 `allkey reveal`，必须继续使用带实时脱敏的 `allkey run`**。
@@ -372,6 +374,7 @@ allkey recovery
 | `allkey apply [<preset>\|all] [--dry-run] [--yes] [--json]` | 按当前系统一键装配环境（真 TTY 人工确认、`.bak` 备份、`0600`/`0700`） |
 | `allkey sync [--dir <path> \| --git <repo> \| --ssh <user@host:path>] [--json]` | 点对点双向同步加密单文件 `vault.age` |
 | `allkey update [--check] [--version <tag>] [--method <auto\|homebrew\|direct>] [--force] [--json]` | 双链路自动更新：Homebrew 安装走 `brew upgrade`，独立二进制走 GitHub Releases + `SHA256SUMS.txt` 校验并原子替换（Cargo 安装给出 `cargo install` 指引） |
+| `allkey ui [--no-open] [--idle-timeout <30..3600>]` | 人类专属：启动仅限 `127.0.0.1` 随机端口的嵌入式本地可视化管理台（三流真 TTY 启动、列表零明文、一键复制 30s 自动清空、查看明文强制重验主密码、空闲自动退出清零内存；严禁 AI 拉起或调用） |
 | `allkey mcp` | 启动原生 MCP（stdio JSON-RPC 2.0）零明文工具服务 |
 
 ---
