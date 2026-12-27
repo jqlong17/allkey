@@ -11,6 +11,10 @@ fn xcrun(args: &[&str]) -> PathBuf {
 
 fn main() {
     println!("cargo:rerun-if-changed=src/device/macos.swift");
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // Nested clap builders can exhaust the default 1 MiB main stack in debug builds.
+        println!("cargo:rustc-link-arg-bin=allkey=/STACK:4194304");
+    }
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
