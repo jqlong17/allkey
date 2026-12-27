@@ -21,7 +21,7 @@ use crate::notes_blind::{
 };
 use crate::paths::{expand_tilde_path, resolve_vault_path};
 use crate::presets::{find_preset, infer_preset_for_key, PRESETS};
-use crate::prompt::{load_for_run, PromptMode};
+use crate::prompt::{load_for_run, resolve_interactive_passphrase, PromptMode};
 use crate::run::run_with_redaction;
 use crate::scan::scan_local_credentials;
 use crate::session::{
@@ -282,7 +282,7 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Generate a high-entropy offline recovery code and export an emergency `.recovery.age` backup
+    /// Export an emergency backup. Requires a terminal on all three streams and a fresh master passphrase
     Recovery {
         /// Output path for the recovery-encrypted vault backup (default: <vault>.recovery.age)
         #[arg(long, value_name = "PATH")]
@@ -469,6 +469,17 @@ pub enum NotesCommand {
     },
 }
 
+fn recovery_terminal(interactive: bool, stdout_tty: bool) -> bool {
+    interactive && stdout_tty
+}
+
+#[test]
+fn recovery_also_requires_terminal_output() {
+    assert!(recovery_terminal(true, true));
+    assert!(!recovery_terminal(true, false));
+    assert!(!recovery_terminal(false, true));
+}
+
 pub fn execute(cli: Cli) -> Result<i32> {
     let vault_path = resolve_vault_path(cli.vault.as_deref())?;
 
@@ -599,7 +610,11 @@ pub fn execute(cli: Cli) -> Result<i32> {
                 .then(|| crate::prompt::device_terminal_lock(&vault_path))
                 .transpose()?;
             let passphrase = if device {
-                let reason = format!("Unlock allkey for {} seconds", ttl.max(1));
+                let reason = format!(
+                    "{}\nShare the entire vault with this OS user for {} seconds",
+                    crate::prompt::command_description(&vault_path, "unlock --device"),
+                    ttl.max(1)
+                );
                 device::unlock(&vault_path, &reason)?
             } else if let Ok(env_pw) = std::env::var("ALLKEY_PASSPHRASE") {
                 if !env_pw.is_empty() {
@@ -694,7 +709,7 @@ pub fn execute(cli: Cli) -> Result<i32> {
         } => {
             validate_entry_name(&name)?;
             let preset_resolved = resolve_preset_arg(preset.as_deref(), &name)?;
-            let passphrase = resolve_passphrase(&vault_path, true)?;
+            let passphrase = resolve_interactive_passphrase(&vault_path, "set", stdin)?;
             let mut vault = load_vault(&vault_path, &passphrase)?;
 
             let secret_val: Zeroizing<String> = if stdin {
@@ -776,7 +791,7 @@ pub fn execute(cli: Cli) -> Result<i32> {
                 ),
             };
 
-            let passphrase = resolve_passphrase(&vault_path, true)?;
+            let passphrase = resolve_interactive_passphrase(&vault_path, "set-file", false)?;
             let mut vault = load_vault(&vault_path, &passphrase)?;
             let raw = Zeroizing::new(
                 fs::read(&src)
@@ -833,6 +848,7 @@ pub fn execute(cli: Cli) -> Result<i32> {
             if matches!(target.to_ascii_lowercase().as_str(), "notes" | "note") {
                 return execute_notes_import(
                     &vault_path,
+                    "import notes",
                     clipboard,
                     explicit_clear,
                     no_clear_clipboard,
@@ -844,7 +860,7 @@ pub fn execute(cli: Cli) -> Result<i32> {
                 );
             }
 
-            let passphrase = resolve_passphrase(&vault_path, true)?;
+            let passphrase = resolve_interactive_passphrase(&vault_path, "import", false)?;
             let mut vault = load_vault(&vault_path, &passphrase)?;
             let report = import_target(&mut vault, &target, file.as_deref())?;
             save_vault(&vault_path, &mut vault, &passphrase)?;
@@ -889,6 +905,7 @@ pub fn execute(cli: Cli) -> Result<i32> {
             json: as_json,
         } => execute_notes_import(
             &vault_path,
+            "paste",
             clipboard,
             explicit_clear,
             no_clear_clipboard,
@@ -905,7 +922,7 @@ pub fn execute(cli: Cli) -> Result<i32> {
             preset,
             json: as_json,
         } => {
-            let passphrase = resolve_passphrase(&vault_path, true)?;
+            let passphrase = resolve_interactive_passphrase(&vault_path, "list", false)?;
             let vault = load_vault(&vault_path, &passphrase)?;
             let summaries = vault.summaries(preset.as_deref());
 
@@ -964,7 +981,7 @@ pub fn execute(cli: Cli) -> Result<i32> {
         }
 
         Commands::Rm { name, json: as_json } => {
-            let passphrase = resolve_passphrase(&vault_path, true)?;
+            let passphrase = resolve_interactive_passphrase(&vault_path, "rm", false)?;
             let mut vault = load_vault(&vault_path, &passphrase)?;
             if vault.entries.remove(&name).is_none() {
                 return Err(AppError::not_found(format!(
@@ -1026,7 +1043,7 @@ pub fn execute(cli: Cli) -> Result<i32> {
                 has_env_passphrase,
             )?;
 
-            let passphrase = resolve_passphrase(&vault_path, true)?;
+            let passphrase = resolve_interactive_passphrase(&vault_path, "apply", false)?;
             let vault = load_vault(&vault_path, &passphrase)?;
 
             if auth_mode == ApplyAuthMode::InteractiveTtyRequired {
@@ -1071,7 +1088,15 @@ pub fn execute(cli: Cli) -> Result<i32> {
         }
 
         Commands::Recovery { out, json: as_json } => {
-            let passphrase = resolve_passphrase(&vault_path, true)?;
+            if !recovery_terminal(is_interactive_tty(), io::stdout().is_terminal()) {
+                return Err(AppError::new(
+                    "tty_confirmation_required",
+                    "Recovery requires an interactive terminal on stdin, stdout and stderr.",
+                ));
+            }
+            let passphrase = crate::session::prompt_passphrase(
+                "Master passphrase to export the entire vault and display its recovery code: ",
+            )?;
             let vault = load_vault(&vault_path, &passphrase)?;
             let out_path = match out {
                 Some(p) => expand_tilde_path(&p)?,
@@ -1389,6 +1414,7 @@ fn execute_cloud(vault_path: &Path, action: CloudCommand) -> Result<i32> {
 #[allow(clippy::too_many_arguments)]
 fn execute_notes_import(
     vault_path: &Path,
+    operation: &'static str,
     clipboard: bool,
     explicit_clear_clipboard: bool,
     no_clear_clipboard: bool,
@@ -1462,7 +1488,9 @@ fn execute_notes_import(
         return Ok(0);
     }
 
-    let passphrase = resolve_passphrase(vault_path, true)?;
+    let passphrase = resolve_interactive_passphrase(
+        vault_path, operation, stdin_flag && !clipboard && file_opt.is_none(),
+    )?;
     let mut vault = load_vault(vault_path, &passphrase)?;
     let parsed = parse_notes_text(&raw_text, Some(&vault));
 
@@ -1613,7 +1641,7 @@ fn execute_notes_blind(vault_path: &Path, action: NotesCommand) -> Result<i32> {
                 clipboard,
                 stdin: stdin || implicit_stdin,
             };
-            let report = mask_note_and_create_session(vault_path, &source, true)?;
+            let report = mask_note_and_create_session(vault_path, &source, !implicit_stdin)?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
             } else {

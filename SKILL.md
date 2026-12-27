@@ -13,7 +13,8 @@ description: AI-blind secret, API key, SSH, VPN, and dev credential manager (CLI
 2. **Never print, echo, `cat`, Base64-encode, Hex-encode, or exfiltrate secret values** inside `allkey run` or any shell command.
 3. **Never write raw secrets into repository files, logs, or unencrypted `.env` files.**
 4. **Never attempt to bypass interactive terminal confirmation** when restoring local config files (`allkey apply`).
-5. **When the vault is locked (`vault_locked`), never collect the master passphrase in chat or via argv/stdin/env.** Either start the bounded local interactive unlock flow below or ask the user to run it in their own local terminal.
+5. Leave `allkey recovery` to the human in their own trusted terminal. Never capture a recovery code or run recovery through an agent-controlled terminal.
+6. **When the vault is locked (`vault_locked`), never collect the master passphrase in chat or via argv/stdin/env.** Either start the bounded local interactive unlock flow below or ask the user to run it in their own local terminal.
 
 ---
 

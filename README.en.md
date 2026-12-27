@@ -320,6 +320,8 @@ Worried about forgetting your single master password? Run once:
 allkey recovery
 ```
 
+Run this yourself in a trusted terminal. All three standard streams must be terminals even with `--json`. Enter the master passphrase again. Device approval, sessions and environment variables cannot authorize recovery.
+
 This prints a high-entropy, human-readable offline recovery code (`AK-XXXX-...`, shown once and never saved to disk) and exports a standard `age` emergency backup `<vault>.recovery.age`. Write the code down in a physical notebook or offline safe so you can always recover your vault.
 
 ### 4. Honest Threat Model: What It Protects vs. What It Doesn't

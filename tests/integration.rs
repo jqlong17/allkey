@@ -823,20 +823,27 @@ fn test_recovery_backup_and_decrypt_restore() {
         .unwrap();
     assert!(out.status.success());
 
-    // Generate default recovery backup (<vault>.recovery.age)
-    let out = allkey_bin()
-        .env("ALLKEY_HOME", &home)
-        .env("ALLKEY_PASSPHRASE", master_pass)
-        .args(["recovery", "--json"])
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "recovery failed: {}", String::from_utf8_lossy(&out.stderr));
-    let rec_json: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(rec_json["status"], "recovery_created");
-    assert_eq!(rec_json["entries_count"], 2);
-    let rec_code = rec_json["recovery_code"].as_str().unwrap().to_string();
-    let rec_file = Path::new(rec_json["recovery_file"].as_str().unwrap()).to_path_buf();
+    let vault_path = home.join(".allkey/vault.age");
+    let rec_file = allkey::vault::default_recovery_path(&vault_path);
+    let custom_out = tmp.path().join("offsite/backup.recovery.age");
+    for json in [true, false] {
+        let mut command = allkey_bin();
+        command.env("ALLKEY_HOME", &home)
+            .env("ALLKEY_PASSPHRASE", master_pass)
+            .arg("recovery");
+        if json {
+            command.arg("--json").arg("--out").arg(&custom_out);
+        }
+        let out = command.output().unwrap();
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("tty_confirmation_required"));
+        assert!(!rec_file.exists() && !custom_out.exists());
+    }
 
+    // Test the format independently of the mandatory interactive CLI authorization.
+    let original = allkey::vault::load_vault(&vault_path, master_pass).unwrap();
+    let rec_code = allkey::vault::create_recovery_backup(&original, &rec_file).unwrap();
     assert!(rec_code.starts_with("AK-"));
     assert_eq!(rec_code.split('-').count(), 7);
     assert_eq!(rec_file, home.join(".allkey/vault.recovery.age"));
@@ -846,7 +853,7 @@ fn test_recovery_backup_and_decrypt_restore() {
     for entry in fs::read_dir(home.join(".allkey")).unwrap().flatten() {
         let bytes = fs::read(entry.path()).unwrap();
         let lossy = String::from_utf8_lossy(&bytes);
-        assert!(!lossy.contains(&rec_code), "recovery code must never be stored on disk!");
+        assert!(!lossy.contains(rec_code.as_str()), "recovery code must never be stored on disk!");
     }
 
     // Master passphrase must NOT decrypt the recovery file; recovery code MUST decrypt all entries
@@ -865,7 +872,7 @@ fn test_recovery_backup_and_decrypt_restore() {
     // Verify `allkey --vault <recovery_file> list --json` works directly with recovery code
     let out = allkey_bin()
         .env("ALLKEY_HOME", &home)
-        .env("ALLKEY_PASSPHRASE", &rec_code)
+        .env("ALLKEY_PASSPHRASE", rec_code.as_str())
         .args(["--vault", rec_file.to_str().unwrap(), "list", "--json"])
         .output()
         .unwrap();
@@ -873,15 +880,7 @@ fn test_recovery_backup_and_decrypt_restore() {
     let list_json: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(list_json["count"], 2);
 
-    // Custom --out path also works
-    let custom_out = tmp.path().join("offsite/backup.recovery.age");
-    let out = allkey_bin()
-        .env("ALLKEY_HOME", &home)
-        .env("ALLKEY_PASSPHRASE", master_pass)
-        .args(["recovery", "--out", custom_out.to_str().unwrap(), "--json"])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
+    let _code = allkey::vault::create_recovery_backup(&original, &custom_out).unwrap();
     assert!(custom_out.is_file());
 }
 

@@ -92,13 +92,24 @@ fn unavailable() -> AppError {
 /// Resolve a passphrase for an interactive management command. Existing env/session
 /// credentials win; on an enrolled local desktop terminal, use system verification
 /// before falling back to hidden terminal input.
-pub(crate) fn resolve_interactive_passphrase(path: &Path) -> Result<Zeroizing<String>> {
+pub(crate) fn resolve_interactive_passphrase(
+    path: &Path,
+    operation: &'static str,
+    explicit_stdin: bool,
+) -> Result<Zeroizing<String>> {
+    use std::io::IsTerminal;
     if let Some(password) = available_passphrase(path)? {
         return Ok(password);
     }
+    if !command_terminal(
+        std::io::stdin().is_terminal(),
+        std::io::stderr().is_terminal(),
+        explicit_stdin,
+    ) {
+        return Err(vault_locked());
+    }
     #[cfg(any(target_os = "macos", windows))]
     if command_may_prompt_device(
-        command_terminal(),
         remote_session(),
         std::env::var_os("CI").is_some(),
         path.is_file() && desktop::local_desktop(),
@@ -112,33 +123,28 @@ pub(crate) fn resolve_interactive_passphrase(path: &Path) -> Result<Zeroizing<St
             if waited {
                 return Err(vault_locked());
             }
-            let description = command_description(path);
+            let description = command_description(path, operation);
             return device_passphrase(path, &description, deadline);
         }
     }
-    prompt_passphrase("Master passphrase: ")
+    crate::session::read_hidden(&format!(
+        "{}\nMaster passphrase: ",
+        command_description(path, operation)
+    ))
+}
+
+fn command_terminal(stdin_tty: bool, stderr_tty: bool, explicit_stdin: bool) -> bool {
+    stderr_tty && (stdin_tty || explicit_stdin)
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
-fn command_may_prompt_device(terminal: bool, remote: bool, ci: bool, local_desktop: bool) -> bool {
-    terminal && !remote && !ci && local_desktop
+fn command_may_prompt_device(remote: bool, ci: bool, local_desktop: bool) -> bool {
+    !remote && !ci && local_desktop
 }
 
-#[cfg(any(target_os = "macos", windows))]
-fn command_terminal() -> bool {
-    use std::io::IsTerminal;
-    std::io::stdin().is_terminal()
-        || std::io::stdout().is_terminal()
-        || std::io::stderr().is_terminal()
-}
-
-#[cfg(any(target_os = "macos", windows))]
-fn command_description(path: &Path) -> String {
+pub(crate) fn command_description(path: &Path, operation: &str) -> String {
     let vault = path.file_name().and_then(|p| p.to_str()).unwrap_or("?");
-    format!(
-        "Unlock this allkey vault for an interactive command\nVault: {}",
-        label(vault)
-    )
+    format!("allkey {operation}\nVault: {}", label(vault))
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -477,20 +483,19 @@ mod tests {
 
     #[test]
     fn management_commands_use_device_only_on_local_desktop_terminals() {
-        assert!(command_may_prompt_device(true, false, false, true));
-        for (terminal, remote, ci, local_desktop) in [
-            (false, false, false, true),
-            (true, true, false, true),
-            (true, false, true, true),
-            (true, false, false, false),
-        ] {
-            assert!(!command_may_prompt_device(
-                terminal,
-                remote,
-                ci,
-                local_desktop
-            ));
-        }
+        assert!(command_terminal(true, true, false));
+        assert!(command_terminal(false, true, true));
+        assert!(!command_terminal(false, true, false));
+        assert!(!command_terminal(true, false, false));
+        assert!(!command_terminal(false, false, true));
+        assert!(command_may_prompt_device(false, false, true));
+        assert!(!command_may_prompt_device(true, false, true));
+        assert!(!command_may_prompt_device(false, true, true));
+        assert!(!command_may_prompt_device(false, false, false));
+        assert_eq!(
+            command_description(Path::new("/private/test\r.age"), "notes commit"),
+            "allkey notes commit\nVault: test?.age"
+        );
     }
 
     #[test]

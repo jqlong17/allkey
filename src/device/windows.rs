@@ -302,6 +302,8 @@ fn write(mut name: Vec<u16>, ciphertext: &mut [u8]) -> Result<()> {
 }
 
 pub(super) fn unlock(account: &str, reason: &str) -> Result<Zeroizing<String>> {
+    // WebAuthn cannot show our reason. GUI requests already have a summary.
+    eprintln!("{reason}");
     unlock_for_window(account, reason, 0)
 }
 

@@ -44,6 +44,13 @@ fn session_file_path(vault_path: &Path) -> Result<PathBuf> {
 }
 
 pub fn prompt_passphrase(prompt: &str) -> Result<Zeroizing<String>> {
+    if !crate::apply::is_interactive_tty() {
+        return Err(vault_locked());
+    }
+    read_hidden(prompt)
+}
+
+pub(crate) fn read_hidden(prompt: &str) -> Result<Zeroizing<String>> {
     let pw = rpassword::prompt_password(prompt)
         .map_err(|e| AppError::io("Failed reading passphrase from terminal", e))?;
     if pw.is_empty() {
@@ -69,14 +76,14 @@ pub fn prompt_new_passphrase() -> Result<Zeroizing<String>> {
 /// Resolve passphrase using precedence:
 /// 1. `ALLKEY_PASSPHRASE` environment variable
 /// 2. OS-native / kernel-memory unlocked session cache
-/// 3. Local device verification or hidden prompt (if `allow_prompt` is true)
+/// 3. Hidden terminal input. Device prompts require a named CLI operation.
 pub fn resolve_passphrase(vault_path: &Path, allow_prompt: bool) -> Result<Zeroizing<String>> {
     if let Some(cached) = available_passphrase(vault_path)? {
         return Ok(cached);
     }
 
     if allow_prompt {
-        return crate::prompt::resolve_interactive_passphrase(vault_path);
+        return prompt_passphrase("Master passphrase: ");
     }
 
     Err(vault_locked())

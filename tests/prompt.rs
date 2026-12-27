@@ -59,6 +59,27 @@ fn redirected_run_never_reads_the_terminal_or_prompts_over_ssh() {
 }
 
 #[test]
+fn redirected_management_commands_do_not_open_the_controlling_terminal() {
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir(home.path().join(".allkey")).unwrap();
+    fs::write(home.path().join(".allkey/vault.age"), b"locked fixture").unwrap();
+    for args in [
+        &["list"][..],
+        &["rm", "SAMPLE"],
+        &["set", "SAMPLE", "--stdin"],
+        &["notes", "mask", "--stdin"],
+        &["unlock"],
+        &["init", "--force"],
+    ] {
+        let out = allkey(home.path()).args(args).arg("--json").output().unwrap();
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        let error: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(error["error"], "vault_locked");
+    }
+}
+
+#[test]
 fn available_credentials_skip_gui_preserve_stdin_and_do_not_forward_master_passphrase() {
     use std::io::Write;
     let home = tempfile::tempdir().unwrap();

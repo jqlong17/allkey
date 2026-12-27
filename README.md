@@ -320,6 +320,8 @@ allkey run --prompt auto -k GITHUB_TOKEN -- gh repo list
 allkey recovery
 ```
 
+请在可信终端中亲自执行，重新输入主密码。即使使用 `--json`，三路标准流也必须全部连接终端。设备授权、共享会话和环境变量无法代替重新输入。
+
 它会生成一串高熵易读的离线恢复码（`AK-XXXX-...`，只在终端显示一次、绝不写入硬盘），并同时导出一份标准 `age` 格式的应急救援包 `<vault>.recovery.age`。把这串恢复码抄在纸质密码本或存进离线备份里，主密码忘掉也能随时救回全部钥匙。
 
 ### 4. 诚实边界（Threat Model）：它防什么 vs 不防什么
