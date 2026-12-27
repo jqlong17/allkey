@@ -34,6 +34,10 @@ pub struct VaultEntry {
     pub kind: EntryKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -48,6 +52,27 @@ pub struct VaultEntry {
     pub mode: Option<u32>,
     pub created_at: String,
     pub updated_at: String,
+    /// Preserves unknown future-version fields on round-trip writes.
+    /// NEVER exposed in `EntrySummary`, `list`, `show`, `mcp`, or `query` search.
+    #[serde(flatten, default)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+fn zeroize_json_value(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::String(s) => s.zeroize(),
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                zeroize_json_value(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for val in map.values_mut() {
+                zeroize_json_value(val);
+            }
+        }
+        _ => {}
+    }
 }
 
 impl Drop for VaultEntry {
@@ -58,23 +83,40 @@ impl Drop for VaultEntry {
         if let Some(ref mut c) = self.content_b64 {
             c.zeroize();
         }
+        for val in self.extra.values_mut() {
+            zeroize_json_value(val);
+        }
+        self.extra.clear();
     }
 }
 
 impl VaultEntry {
     pub fn new_kv(value: String, preset: Option<String>, note: Option<String>) -> Self {
+        Self::new_kv_with_meta(Some(value), preset, None, None, note)
+    }
+
+    pub fn new_kv_with_meta(
+        value: Option<String>,
+        preset: Option<String>,
+        account: Option<String>,
+        url: Option<String>,
+        note: Option<String>,
+    ) -> Self {
         let now = Utc::now().to_rfc3339();
         Self {
             kind: EntryKind::Kv,
             preset,
+            account,
+            url,
             note,
-            value: Some(value),
+            value,
             content_b64: None,
             filename: None,
             target_path: None,
             mode: None,
             created_at: now.clone(),
             updated_at: now,
+            extra: BTreeMap::new(),
         }
     }
 
@@ -91,6 +133,8 @@ impl VaultEntry {
         Self {
             kind: EntryKind::File,
             preset,
+            account: None,
+            url: None,
             note,
             value: None,
             content_b64: Some(encoded),
@@ -99,7 +143,12 @@ impl VaultEntry {
             mode,
             created_at: now.clone(),
             updated_at: now,
+            extra: BTreeMap::new(),
         }
+    }
+
+    pub fn has_secret(&self) -> bool {
+        self.value.is_some() || self.content_b64.is_some()
     }
 
     pub fn decode_file_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
@@ -117,7 +166,10 @@ impl VaultEntry {
         EntrySummary {
             name: name.to_string(),
             kind: self.kind,
+            has_secret: self.has_secret(),
             preset: self.preset.clone(),
+            account: self.account.clone(),
+            url: self.url.clone(),
             note: self.note.clone(),
             filename: self.filename.clone(),
             target_path: self.target_path.clone(),
@@ -131,8 +183,14 @@ impl VaultEntry {
 pub struct EntrySummary {
     pub name: String,
     pub kind: EntryKind,
+    #[serde(default)]
+    pub has_secret: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -142,11 +200,34 @@ pub struct EntrySummary {
     pub updated_at: String,
 }
 
+impl EntrySummary {
+    /// Human-readable entry type distinguishing secret KV (`kv`), metadata-only (`info`), and `file`.
+    pub fn display_type(&self) -> &'static str {
+        match self.kind {
+            EntryKind::File => "file",
+            EntryKind::Kv if self.has_secret => "kv",
+            EntryKind::Kv => "info",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultData {
     pub version: u32,
     pub updated_at: String,
     pub entries: BTreeMap<String, VaultEntry>,
+    /// Preserves unknown future-version top-level vault fields on round-trip writes.
+    #[serde(flatten, default)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl Drop for VaultData {
+    fn drop(&mut self) {
+        for val in self.extra.values_mut() {
+            zeroize_json_value(val);
+        }
+        self.extra.clear();
+    }
 }
 
 impl Default for VaultData {
@@ -161,6 +242,7 @@ impl VaultData {
             version: VAULT_SCHEMA_VERSION,
             updated_at: Utc::now().to_rfc3339(),
             entries: BTreeMap::new(),
+            extra: BTreeMap::new(),
         }
     }
 
@@ -169,6 +251,19 @@ impl VaultData {
     }
 
     pub fn summaries(&self, preset_filter: Option<&str>) -> Vec<EntrySummary> {
+        self.summaries_filtered(preset_filter, None)
+    }
+
+    pub fn summaries_filtered(
+        &self,
+        preset_filter: Option<&str>,
+        query: Option<&str>,
+    ) -> Vec<EntrySummary> {
+        let normalized_query = query
+            .map(|q| q.trim())
+            .filter(|q| !q.is_empty())
+            .map(|q| q.to_lowercase());
+
         self.entries
             .iter()
             .filter(|(_, entry)| match preset_filter {
@@ -177,6 +272,32 @@ impl VaultData {
                     .as_deref()
                     .map(|p| p.eq_ignore_ascii_case(filter))
                     .unwrap_or(false),
+                None => true,
+            })
+            .filter(|(name, entry)| match normalized_query.as_deref() {
+                Some(q) => {
+                    name.to_lowercase().contains(q)
+                        || entry
+                            .preset
+                            .as_deref()
+                            .map(|v| v.to_lowercase().contains(q))
+                            .unwrap_or(false)
+                        || entry
+                            .account
+                            .as_deref()
+                            .map(|v| v.to_lowercase().contains(q))
+                            .unwrap_or(false)
+                        || entry
+                            .url
+                            .as_deref()
+                            .map(|v| v.to_lowercase().contains(q))
+                            .unwrap_or(false)
+                        || entry
+                            .note
+                            .as_deref()
+                            .map(|v| v.to_lowercase().contains(q))
+                            .unwrap_or(false)
+                }
                 None => true,
             })
             .map(|(name, entry)| entry.summary(name))
@@ -289,6 +410,90 @@ pub fn validate_entry_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+pub const MAX_METADATA_FIELD_CHARS: usize = 2048;
+
+/// Returns true for ASCII/Unicode control characters, Unicode line/paragraph separators,
+/// and BiDi override/isolate spoofing characters that must never appear in metadata or terminal UI.
+pub fn is_forbidden_metadata_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Defense-in-depth terminal sanitizer for human-formatted views (`allkey list`, `allkey show`)
+/// so historical vault entries containing control or BiDi characters cannot spoof terminal output.
+pub fn sanitize_terminal_display(s: &str) -> String {
+    s.chars()
+        .map(|c| if is_forbidden_metadata_char(c) { '?' } else { c })
+        .collect()
+}
+
+/// Validate a non-sensitive metadata field (`account`, `url`, `note`):
+/// trims whitespace, enforces length <= 2048 chars, requires non-empty content,
+/// and rejects control, ANSI/CSI, line-separator, and BiDi spoofing characters.
+pub fn validate_metadata_field(field: &str, val: &str) -> Result<String> {
+    if val.chars().any(is_forbidden_metadata_char) {
+        return Err(AppError::invalid_input(format!(
+            "Metadata field '{field}' must not contain control, escape, line-separator, or BiDi characters"
+        )));
+    }
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::invalid_input(format!(
+            "Metadata field '{field}' cannot be empty"
+        )));
+    }
+    if trimmed.chars().count() > MAX_METADATA_FIELD_CHARS {
+        return Err(AppError::invalid_input(format!(
+            "Metadata field '{field}' is too long (max {MAX_METADATA_FIELD_CHARS} characters)"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validate a `--url` metadata field.
+/// Applies `validate_metadata_field` and rejects URLs containing embedded passwords (`scheme://user:pass@host`)
+/// so plaintext secrets are never accidentally stored in AI-visible metadata.
+pub fn validate_url_field(val: &str) -> Result<String> {
+    let cleaned = validate_metadata_field("url", val)?;
+
+    let authority = if let Some((_, rest)) = cleaned.split_once("://") {
+        Some(rest.split(['/', '?', '#']).next().unwrap_or(""))
+    } else {
+        cleaned
+            .strip_prefix("//")
+            .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or(""))
+    };
+
+    if let Some(auth) = authority {
+        if let Some((userinfo, _host)) = auth.rsplit_once('@') {
+            if userinfo.contains(':') {
+                return Err(AppError::invalid_input(
+                    "URL must not contain embedded passwords (`user:pass@host`). Store secrets in the encrypted value field instead of `--url`.",
+                ));
+            }
+        }
+    } else {
+        let head = cleaned.split(['/', '?', '#']).next().unwrap_or("");
+        if let Some((before_at, _host)) = head.rsplit_once('@') {
+            if let Some((prefix, rest)) = before_at.split_once(':') {
+                if !prefix.eq_ignore_ascii_case("mailto") || rest.contains(':') {
+                    return Err(AppError::invalid_input(
+                        "URL must not contain embedded passwords (`user:pass@host`). Store secrets in the encrypted value field instead of `--url`.",
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(cleaned)
+}
+
 const RECOVERY_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 /// Generate a high-entropy (120-bit CSPRNG) human-readable offline recovery code:
@@ -368,5 +573,171 @@ mod tests {
             default_recovery_path(Path::new("/tmp/custom_vault")),
             PathBuf::from("/tmp/custom_vault.recovery.age")
         );
+    }
+
+    #[test]
+    fn test_metadata_and_url_validation() {
+        assert_eq!(
+            validate_metadata_field("account", "  alice@example.com  ").unwrap(),
+            "alice@example.com"
+        );
+        assert!(validate_metadata_field("account", "   ").is_err());
+        assert!(validate_metadata_field("account", "alice\nbob").is_err());
+        assert!(validate_metadata_field("note", "line1\rline2").is_err());
+        assert!(validate_metadata_field("note", "null\0byte").is_err());
+        // ANSI escapes, C1 CSI, Unicode line/paragraph separators, BiDi spoofing, and overlong strings
+        assert!(validate_metadata_field("note", "\x1b[31mred\x1b[0m").is_err());
+        assert!(validate_metadata_field("note", "\u{009b}2Jclear").is_err());
+        assert!(validate_metadata_field("note", "line1\u{2028}line2").is_err());
+        assert!(validate_metadata_field("note", "line1\u{2029}line2").is_err());
+        assert!(validate_metadata_field("note", "safe\u{202e}spoof").is_err());
+        assert!(validate_metadata_field("note", "safe\u{2066}isolate\u{2069}").is_err());
+        let overlong = "a".repeat(MAX_METADATA_FIELD_CHARS + 1);
+        assert!(validate_metadata_field("note", &overlong).is_err());
+        let max_ok = "a".repeat(MAX_METADATA_FIELD_CHARS);
+        assert_eq!(validate_metadata_field("note", &max_ok).unwrap().len(), MAX_METADATA_FIELD_CHARS);
+        assert_eq!(sanitize_terminal_display("ok\x1b[31m\u{202e}end"), "ok?[31m?end");
+
+        // Valid URLs (including `@` in path/query, ssh username, and mailto)
+        assert_eq!(
+            validate_url_field("https://console.cloudflare.com/login").unwrap(),
+            "https://console.cloudflare.com/login"
+        );
+        assert_eq!(
+            validate_url_field("https://example.com/@profile?email=a:b@c.com").unwrap(),
+            "https://example.com/@profile?email=a:b@c.com"
+        );
+        assert_eq!(
+            validate_url_field("ssh://ubuntu@10.0.0.1").unwrap(),
+            "ssh://ubuntu@10.0.0.1"
+        );
+        assert_eq!(
+            validate_url_field("mailto:alice@example.com").unwrap(),
+            "mailto:alice@example.com"
+        );
+
+        // Embedded password URLs (including `mailto:a:b@example.com` bypass) must be rejected
+        for bad in [
+            "https://user:pass@example.com/admin",
+            "postgresql://admin:s3cr3t@db.internal:5432/prod",
+            "http://user:p@ss@example.com/login",
+            "https://:secret@example.com",
+            "//user:pass@example.com/path",
+            "admin:secret@10.0.0.1/panel",
+            "mailto:a:b@example.com",
+            "MAILTO:alice:hunter2@example.com",
+            "https://example.com\nInjected",
+        ] {
+            let err = validate_url_field(bad).unwrap_err();
+            assert_eq!(err.code, "invalid_input", "expected invalid_input for {bad}");
+        }
+    }
+
+    #[test]
+    fn test_summaries_filtered_and_backward_compat_deserialization() {
+        // v0.5.1 vault JSON without `account` or `url` fields must deserialize cleanly
+        let legacy_json = r#"{
+            "version": 1,
+            "updated_at": "2026-01-01T00:00:00Z",
+            "entries": {
+                "LEGACY_KEY": {
+                    "kind": "kv",
+                    "preset": "ai",
+                    "note": "old note",
+                    "value": "sk-legacy-123456",
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:00Z"
+                }
+            }
+        }"#;
+        let mut vault: VaultData = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(vault.entries["LEGACY_KEY"].account, None);
+        assert_eq!(vault.entries["LEGACY_KEY"].url, None);
+        assert!(vault.entries["LEGACY_KEY"].has_secret());
+
+        vault.entries.insert(
+            "APPLE_ID_MAIN".to_string(),
+            VaultEntry::new_kv_with_meta(
+                None,
+                Some("apple-dev".into()),
+                Some("dev@example.com".into()),
+                Some("https://appstoreconnect.apple.com".into()),
+                Some("Main App Store Connect account".into()),
+            ),
+        );
+
+        let all = vault.summaries_filtered(None, None);
+        assert_eq!(all.len(), 2);
+
+        let by_account = vault.summaries_filtered(None, Some("DEV@EXAMPLE.COM"));
+        assert_eq!(by_account.len(), 1);
+        assert_eq!(by_account[0].name, "APPLE_ID_MAIN");
+        assert!(!by_account[0].has_secret);
+        assert_eq!(by_account[0].display_type(), "info");
+
+        let by_url = vault.summaries_filtered(None, Some("appstoreconnect"));
+        assert_eq!(by_url.len(), 1);
+        assert_eq!(by_url[0].name, "APPLE_ID_MAIN");
+
+        let by_preset_and_query = vault.summaries_filtered(Some("ai"), Some("old NOTE"));
+        assert_eq!(by_preset_and_query.len(), 1);
+        assert_eq!(by_preset_and_query[0].name, "LEGACY_KEY");
+        assert!(by_preset_and_query[0].has_secret);
+        assert_eq!(by_preset_and_query[0].display_type(), "kv");
+    }
+
+    #[test]
+    fn test_forward_compatible_unknown_fields_preserved_and_never_exposed_or_searched() {
+        let future_json = r#"{
+            "version": 1,
+            "updated_at": "2026-06-01T00:00:00Z",
+            "future_vault_meta": {"v": 2, "tags": ["beta"]},
+            "entries": {
+                "FUTURE_ENTRY": {
+                    "kind": "kv",
+                    "preset": "ai",
+                    "note": "visible note",
+                    "value": "sk-future-123456",
+                    "future_entry_field": "keep-me-opaque-secret",
+                    "created_at": "2026-06-01T00:00:00Z",
+                    "updated_at": "2026-06-01T00:00:00Z"
+                }
+            }
+        }"#;
+        let vault: VaultData = serde_json::from_str(future_json).unwrap();
+        assert_eq!(vault.extra["future_vault_meta"]["v"], 2);
+        assert_eq!(
+            vault.entries["FUTURE_ENTRY"].extra["future_entry_field"],
+            "keep-me-opaque-secret"
+        );
+
+        // Re-serialize and confirm unknown fields round-trip intact
+        let roundtrip: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&vault).unwrap()).unwrap();
+        assert_eq!(roundtrip["future_vault_meta"]["v"], 2);
+        assert_eq!(
+            roundtrip["entries"]["FUTURE_ENTRY"]["future_entry_field"],
+            "keep-me-opaque-secret"
+        );
+
+        // `EntrySummary` and `summaries_filtered` MUST NOT expose or search `extra`
+        let summary_json =
+            serde_json::to_string(&vault.entries["FUTURE_ENTRY"].summary("FUTURE_ENTRY")).unwrap();
+        assert!(!summary_json.contains("future_entry_field"));
+        assert!(!summary_json.contains("keep-me-opaque-secret"));
+        assert!(
+            vault
+                .summaries_filtered(None, Some("keep-me-opaque"))
+                .is_empty(),
+            "query search must never inspect unknown future `extra` fields"
+        );
+
+        // `AllkeyConfig` also preserves unknown future fields
+        let cfg_json = r#"{"prompt":"auto","future_device_binding":{"enabled":true}}"#;
+        let cfg: crate::paths::AllkeyConfig = serde_json::from_str(cfg_json).unwrap();
+        assert_eq!(cfg.extra["future_device_binding"]["enabled"], true);
+        let cfg_rt: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(cfg_rt["future_device_binding"]["enabled"], true);
     }
 }

@@ -305,12 +305,20 @@ allkey run --prompt auto -k GITHUB_TOKEN -- gh repo list
 
 | MCP 工具 | 用途（全程 0 明文返回） |
 | --- | --- |
-| `allkey_list` | 列出密钥盒元数据目录（名称 / 类型 / Preset / 备注，需先在本机 `allkey unlock`） |
+| `allkey_list` | 列出密钥盒元数据目录（名称 / 类型 / 是否含密钥 / Preset / 账号 / 网址 / 备注，支持 `preset` 与 `query` 过滤，需先在本机 `allkey unlock`） |
 | `allkey_scan` | 零泄漏盘点本机已有凭据路径与权限状态 |
 | `allkey_presets` | 查询内置 8 大场景预设与标准环境变量模板 |
 | `allkey_notes_list` | 零明文列出未锁定苹果备忘录（或本地目录）标题与候选密钥数量 |
 | `allkey_notes_mask` | 本地抽芯脱敏，返回只含 `__SECRET_N__` 的填空骨架（15 分钟 TTL 加密会话） |
 | `allkey_notes_commit` | 接收 AI 命名与分类映射，本机内存回填明文入库并立即销毁临时会话 |
+
+> 安全红线：`allkey copy`、`allkey reveal`、`allkey exec` 与 `allkey show` 均**绝不暴露**给原生 MCP 服务。
+
+#### 人类专属：`allkey copy` / `allkey reveal`、`allkey exec` 与非敏感资料条目
+
+- **人类亲手取密（`allkey copy` / `allkey reveal`）**：仅限本机真实交互终端（强制 `stdin` / `stdout` / `stderr` 三流同时为 TTY），每次均强制现场重新隐藏输入主密码（严格忽略 `ALLKEY_PASSPHRASE` 与已有解锁会话，且不写入缓存；提示语输出至 `stderr`，`copy` 严格零 `stdout`）。`allkey copy <NAME> [--ttl 30]` 将密钥写入系统剪贴板（远程 SSH 会话会被拦截以防写入远端桌面剪贴板）并拉起独立后台计时器（`1..=300` 秒），到期前校验加盐 SHA-256——仅当剪贴板内容仍未变更时自动清空，绝不误删你后续复制的内容；`allkey reveal <NAME>` 输出告警后在终端一次性打印明文（允许在交互式 SSH 终端中使用）。AI 与管道/重定向调用会被 `tty_required` 硬拦截。
+- **人类受信任长驻/交互进程（`allkey exec`）**：与 `allkey run` 共享 `-k` / `--preset` / `--all` / `--prompt` / `--non-interactive` 语义，但**不做输出打码且直接继承终端 stdio**（Unix 原生 `exec` 进程替换、PID 不变、零伴随进程；Windows 直接启动并等待退出码），启动前立即 `drop` 无关密钥并剥离 `ALLKEY_PASSPHRASE`。**非 TTY 管道防提权护栏**：在非真实三流 TTY 且未显式提供 `ALLKEY_PASSPHRASE` 的管道环境中，`exec` **严禁复用已解锁会话缓存**——默认直接以 `tty_required` 拒绝（防止管道 AI Agent 绕过 `run` 脱敏防线）；仅当在本地桌面显式传 `--prompt gui` 经真人弹窗现场确认时才放行。**AI Agent 严禁调用 `allkey exec`、`allkey copy` 或 `allkey reveal`，必须继续使用带实时脱敏的 `allkey run`**。
+- **非敏感资料条目与检索（`--account` / `--url` / `--no-secret` / `allkey show` / `allkey list -q`）**：`allkey set` 支持附加 `--account`（账号/邮箱）、`--url`（登录地址，自动拦截 `scheme://user:pass@host` 内嵌密码）及 `--no-secret`（纯资料条目，拒绝覆盖已有密码/文件条目）；`allkey show <NAME>` 与 `allkey list -q <关键词>` 均为零明文检索视图。多设备同步使用 `account`/`url` 字段时，建议同步升级所有写入端至最新版（旧版 `v0.5.1` 只读完全兼容，但旧版执行写操作会丢弃其不认识的新增字段；自本版起已内置未知字段保留机制，彻底杜绝后续跨版本写回丢失）。
 
 ### 3. 防忘密死锁：离线应急恢复码（`allkey recovery`）
 
@@ -345,7 +353,7 @@ allkey recovery
 | `allkey lock [--json]` | 立即清除本机解锁会话并擦除遗留缓存 |
 | `allkey recovery [--out <path>] [--json]` | 生成离线恢复码（`AK-XXXX-...`）并导出 `<vault>.recovery.age` 应急救援包 |
 | `allkey scan [--json]` | 零泄漏盘点本机 8 大类凭据路径与权限状态（不读内容） |
-| `allkey set <NAME> [--preset <p>] [--note "<说明>"] [--stdin] [--json]` | 隐藏输入或 `--stdin` 录入密钥（禁止命令行明文参数） |
+| `allkey set <NAME> [--account <账号>] [--url <网址>] [--preset <p>] [--note "<说明>"] [--stdin \| --no-secret] [--json]` | 隐藏输入 / `--stdin` 录入密钥，或 `--no-secret` 仅保存账号/网址/备注等非敏感元数据（禁止命令行明文密码参数与 URL 内嵌密码） |
 | `allkey set-file <NAME> --file <path> [--target <path>] [--preset <p>] [--mode <octal>] [--json]` | 加密收纳多行配置文件 / 私钥 |
 | `allkey import <ssh\|github\|npm\|pypi\|wireguard\|apple-dev\|proxy\|notes> [--file <path>] [--clipboard] [--dry-run] [--yes] [--json]` | 一键收纳本机配置，或纯离线解析文本批量入库 |
 | `allkey paste [--clipboard] [--clear-clipboard] [--stdin] [--file <path>] [--dry-run] [--yes] [--json]` | 纯离线剪贴板搬家（脱敏预览、批量入库、自动清空剪贴板） |
@@ -353,10 +361,14 @@ allkey recovery
 | `allkey notes mask [--title <标题> \| --id <ID> \| --file <路径> \| --clipboard \| --stdin] [--json]` | 备忘录盲搬家 Step 2：本地 4 道筛子挖空换 `__SECRET_N__` |
 | `allkey notes commit --session <ID> (--mapping <JSON> \| --mapping-file <路径>) [--json]` | 备忘录盲搬家 Step 3：本地回填真密码写入 `vault.age`（自动云同步）并销毁临时会话 |
 | `allkey cloud <icloud\|github\|webdav\|dir\|push\|pull\|status\|off> [--json]` | 多端零知识加密云同步 + 自动上云 |
-| `allkey list [--preset <p>] [--json]` | AI 安全目录：仅输出名称、类型、Preset、备注与更新时间，零明文 |
+| `allkey list [--preset <p>] [-q/--query <关键词>] [--json]` | AI 安全目录：按 Preset / 关键词检索元数据（名称、类型 `kv`/`info`/`file`、账号、网址、备注），零明文 |
+| `allkey show <NAME> [--json]` | AI 安全单条详情视图：展示账号、网址、备注与是否含密钥状态，零明文 |
 | `allkey presets [--json]` | 查看内置 8 大场景预设与标准变量名模板 |
 | `allkey rm <NAME> [--json]` | 从加密盒删除指定条目 |
+| `allkey copy <NAME> [--ttl <1..300>]` | 人类专属：三流真 TTY + 强制重输主密码，复制 KV 密钥至剪贴板并到期校验自动清空（默认 30 秒，无 `--json`） |
+| `allkey reveal <NAME>` | 人类专属：三流真 TTY + 强制重输主密码，在本地终端告警并一次性显示 KV 明文（无 `--json`） |
 | `allkey run [--prompt <mode>] [--non-interactive] [-k <NAME> ...] [--preset <p> ...] [--all] -- <CMD> [ARGS...]` | AI 盲用执行：内存注入 + 4KB 滑动窗口防变形打码 |
+| `allkey exec [--prompt <mode>] [--non-interactive] [-k <NAME> ...] [--preset <p> ...] [--all] -- <CMD> [ARGS...]` | 人类专属直通执行：无打码直接继承 stdio（Unix 原生 `exec` 进程替换 / Windows 直启）；非 TTY 下禁复用已解锁会话（需 `ALLKEY_PASSPHRASE` 或本地桌面 `--prompt gui` 确认），严禁 AI 使用 |
 | `allkey apply [<preset>\|all] [--dry-run] [--yes] [--json]` | 按当前系统一键装配环境（真 TTY 人工确认、`.bak` 备份、`0600`/`0700`） |
 | `allkey sync [--dir <path> \| --git <repo> \| --ssh <user@host:path>] [--json]` | 点对点双向同步加密单文件 `vault.age` |
 | `allkey update [--check] [--version <tag>] [--method <auto\|homebrew\|direct>] [--force] [--json]` | 双链路自动更新：Homebrew 安装走 `brew upgrade`，独立二进制走 GitHub Releases + `SHA256SUMS.txt` 校验并原子替换（Cargo 安装给出 `cargo install` 指引） |

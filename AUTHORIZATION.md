@@ -43,7 +43,8 @@ allkey run --prompt auto -k GITHUB_TOKEN -- gh repo list
 
 - 真实终端要求 stdin 和 stderr 都连接终端。管道中的 stdin 留给子进程。检测到 `SSH_CONNECTION`、`SSH_CLIENT` 或 `SSH_TTY` 时，即使开启 X11 转发也不弹桌面窗口。
 - 设置了 `CI` 时，`auto` 和 `gui` 禁止询问。无人值守任务应明确传 `--non-interactive`，即使分配了 PTY 也不会触发 allkey 授权。环境变量和有效会话仍然可用。
-- 这些模式只控制 `run`。交互式管理命令在已绑定的本机桌面终端上优先使用设备验证，并显示操作名和保险库文件名。Windows 在调用 Hello 前将摘要写到终端。仅显式使用 `--stdin` 输入数据时，允许 stdin 为管道且 stderr 为终端。没有可用凭据和合适终端时返回 `vault_locked`。原生 MCP 不发起交互授权。`apply` 写盘仍遵守自己的确认要求。
+- `exec` 的输出不脱敏，仅供人操作。三路均为终端时可按上表授权。只要有一路重定向且未设置有效的 `ALLKEY_PASSPHRASE`，就不能使用共享会话。只有显式传入 `--prompt gui` 才能在本机桌面重新授权。配置文件中的默认模式不能代替这个参数，`--non-interactive` 仍禁止弹窗。请核对窗口中的 `unredacted exec` 标记。
+- `list --json` 和 `show --json` 只使用已有凭据，不触发交互。交互式管理命令在已绑定的本机桌面终端上优先使用设备验证，并显示操作名和保险库文件名。Windows 在调用 Hello 前将摘要写到终端。仅显式使用 `--stdin` 输入数据时，允许 stdin 为管道且 stderr 为终端。没有可用凭据和合适终端时返回 `vault_locked`。原生 MCP 不发起交互授权。`apply` 写盘仍遵守自己的确认要求。
 - `recovery` 导出整个保险库。即使加上 `--json`，stdin、stdout 和 stderr 也必须全是终端，并且必须重新隐藏输入主密码。环境变量、已有会话和设备验证均不能代替这一步。请在自己信任的终端操作，避免录屏、日志或代理托管的终端。
 
 ## 桌面上会看到什么
@@ -162,7 +163,11 @@ A nonempty `ALLKEY_PASSPHRASE` takes priority over a valid vault session. If nei
 | `gui` | Device verification first | Local password dialog only | Refuse |
 | `never` or `--non-interactive` | No prompt | No prompt | No prompt |
 
-Both stdin and stderr must be terminals for hidden input. Pipes belong to the child. Any of `SSH_CONNECTION`, `SSH_CLIENT` and `SSH_TTY` disables desktop prompts even with X11 forwarding. Setting `CI` disables `auto` and `gui` prompts. Use `--non-interactive` for unattended launches even with a PTY. These options control `run` only. Interactive management prompts identify the operation and vault filename and prefer an enrolled device on a local desktop terminal. Windows prints the summary to the terminal before invoking Hello. Only explicit `--stdin` data input allows a pipe with a terminal on stderr. Without credentials or an eligible terminal, the command returns `vault_locked`. Native MCP never prompts. The separate `apply` confirmation rules still apply.
+Both stdin and stderr must be terminals for hidden input. Pipes belong to the child. Any of `SSH_CONNECTION`, `SSH_CLIENT` and `SSH_TTY` disables desktop prompts even with X11 forwarding. Setting `CI` disables `auto` and `gui` prompts. Use `--non-interactive` for unattended launches even with a PTY.
+
+`exec` is for trusted human use and leaves output unredacted. With all three streams attached to terminals it follows the table above. With any stream redirected and no explicit `ALLKEY_PASSPHRASE`, it cannot reuse a session. Fresh local desktop approval requires an explicit `--prompt gui`. A configured default cannot enable it and `--non-interactive` still disables prompts. Look for the `unredacted exec` label.
+
+`list --json` and `show --json` only use existing credentials. Interactive management prompts identify the operation and vault filename and prefer an enrolled device on a local desktop terminal. Windows prints the summary to the terminal before invoking Hello. Only explicit `--stdin` data input allows a pipe with a terminal on stderr. Without credentials or an eligible terminal, the command returns `vault_locked`. Native MCP never prompts. The separate `apply` confirmation rules still apply.
 
 `recovery` exports the entire vault. Even with `--json`, all three streams must be terminals and you must enter the master passphrase again. Environment variables, sessions and device verification cannot authorize this export. Use a trusted terminal without recording, logging or agent control.
 

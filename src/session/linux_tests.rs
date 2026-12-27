@@ -51,6 +51,7 @@ fn isolated_keyring_lifecycle() {
             &[],
             &[],
             true,
+            None,
         )
     };
     helper(

@@ -313,7 +313,7 @@ fn key_wrapping_and_counts_are_display_only() {
     let keys = ["EXAMPLE_SEARCH_KEY".to_owned(), "B".to_owned()];
     let presets = ["ai".to_owned(), "ssh".to_owned()];
     let path = Path::new("vault.age");
-    let request = Request::new(path, "sh", &keys, &presets, false);
+    let request = Request::new(path, "sh", &keys, &presets, false, false);
     let (title, items) = request_details(&request, true);
     assert_eq!(title, "请求的凭据（另有 1 项）");
     assert_eq!(
@@ -323,6 +323,6 @@ fn key_wrapping_and_counts_are_display_only() {
     assert!(request
         .description()
         .ends_with("EXAMPLE_SEARCH_KEY, B, preset ai (+1 more)"));
-    let all = Request::new(path, "sh", &keys, &presets, true);
+    let all = Request::new(path, "sh", &keys, &presets, true, false);
     assert_eq!(request_details(&all, false).1, ["All key-value secrets"]);
 }

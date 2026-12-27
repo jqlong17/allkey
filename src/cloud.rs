@@ -1296,7 +1296,7 @@ fn apply_git_auth_env(cmd: &mut Command, remote_url: &str, token_opt: Option<&st
             let encoded = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(raw.as_bytes()));
             cmd.env("GIT_CONFIG_COUNT", "1");
             cmd.env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader");
-            cmd.env("GIT_CONFIG_VALUE_0", format!("AUTHORIZATION: basic {}", &*encoded));
+            cmd.env("GIT_CONFIG_VALUE_0", format!("AUTHORIZATION: basic {}", *encoded));
         }
     }
 }
@@ -1899,7 +1899,7 @@ fn store_webdav_macos_keychain(account: &str, password: &str) -> Result<()> {
     let hex_pw = Zeroizing::new(hex::encode(password.as_bytes()));
     let cmd = Zeroizing::new(format!(
         "add-generic-password -U -s allkey-cloud-webdav -a \"{account}\" -X {}\n",
-        &*hex_pw
+        *hex_pw
     ));
     let mut child = Command::new("/usr/bin/security")
         .arg("-i")

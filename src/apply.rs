@@ -505,7 +505,7 @@ fn apply_github(vault: &VaultData, dry_run: bool, actions: &mut Vec<ApplyAction>
     } else {
         Vec::new()
     };
-    existing_lines.push(format!("https://{username}:{}@github.com", &*token));
+    existing_lines.push(format!("https://{username}:{}@github.com", *token));
     let payload = Zeroizing::new(format!("{}\n", existing_lines.join("\n")));
 
     let action = write_restored_file(
@@ -637,7 +637,7 @@ fn apply_pkg(vault: &VaultData, dry_run: bool, actions: &mut Vec<ApplyAction>) -
         } else {
             Vec::new()
         };
-        lines.push(format!("//registry.npmjs.org/:_authToken={}", &*npm_token));
+        lines.push(format!("//registry.npmjs.org/:_authToken={}", *npm_token));
         let payload = Zeroizing::new(format!("{}\n", lines.join("\n")));
         actions.push(write_restored_file(
             "pkg",
@@ -653,7 +653,7 @@ fn apply_pkg(vault: &VaultData, dry_run: bool, actions: &mut Vec<ApplyAction>) -
         let dest = home.join(".pypirc");
         let payload = Zeroizing::new(format!(
             "[distutils]\nindex-servers =\n    pypi\n\n[pypi]\nusername = __token__\npassword = {}\n",
-            &*pypi_token
+            *pypi_token
         ));
         actions.push(write_restored_file(
             "pkg",

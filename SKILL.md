@@ -11,10 +11,11 @@ description: AI-blind secret, API key, SSH, VPN, and dev credential manager (CLI
 
 1. **Never ask the user to paste plaintext API keys, tokens, private keys, or their master passphrase into chat.**
 2. **Never print, echo, `cat`, Base64-encode, Hex-encode, or exfiltrate secret values** inside `allkey run` or any shell command.
-3. **Never write raw secrets into repository files, logs, or unencrypted `.env` files.**
-4. **Never attempt to bypass interactive terminal confirmation** when restoring local config files (`allkey apply`).
-5. Leave `allkey recovery` to the human in their own trusted terminal. Never capture a recovery code or run recovery through an agent-controlled terminal.
-6. **When the vault is locked (`vault_locked`), never collect the master passphrase in chat or via argv/stdin/env.** Either start the bounded local interactive unlock flow below or ask the user to run it in their own local terminal.
+3. **Never invoke `allkey exec`, `allkey copy`, or `allkey reveal`** — those commands are strictly for trusted human local terminals (and non-TTY `allkey exec` intentionally blocks reusing unlocked sessions with `tty_required`). AI agents must **always** use `allkey run` (with real-time output redaction).
+4. **Never write raw secrets into repository files, logs, or unencrypted `.env` files.**
+5. **Never attempt to bypass interactive terminal confirmation** when restoring local config files (`allkey apply`).
+6. Leave `allkey recovery` to the human in their own trusted terminal. Never capture a recovery code or run recovery through an agent-controlled terminal.
+7. **When the vault is locked (`vault_locked`), never collect the master passphrase in chat or via argv/stdin/env.** Either start the bounded local interactive unlock flow below or ask the user to run it in their own local terminal.
 
 ---
 
@@ -22,11 +23,13 @@ description: AI-blind secret, API key, SSH, VPN, and dev credential manager (CLI
 
 Whenever a task requires an API key, cloud token, or deployment credential, inspect vault metadata first instead of asking the user:
 
-- **Via MCP (preferred if connected)**: call `allkey_list` (optionally with `preset`), `allkey_presets`, or `allkey_scan`.
+- **Via MCP (preferred if connected)**: call `allkey_list` (optionally with `preset` and/or `query`), `allkey_presets`, or `allkey_scan`.
 - **Via CLI**:
   ```bash
   allkey list --json
   allkey list --preset cloudflare --json
+  allkey list -q "billing@example.com" --json
+  allkey show <ENTRY_NAME> --json
   allkey presets --json
   allkey scan --json
   ```
@@ -40,11 +43,15 @@ Whenever a task requires an API key, cloud token, or deployment credential, insp
   - Start this flow at most once per request. Respect cancellation and the 60-second timeout, never loop or auto-retry. `allkey set` / `allkey set-file` authorize only that single command; they do **not** create a session for MCP.
 - **Key missing**: ask the user to store it directly in their own terminal using hidden input:
   ```bash
-  allkey set <KEY_NAME> --preset <preset> --note "<short description>"
+  allkey set <KEY_NAME> --preset <preset> --account "<user>" --url "<https://...>" --note "<short description>"
+  # Or store non-sensitive account/URL info without a secret:
+  allkey set <ENTRY_NAME> --no-secret --account "<user>" --url "<https://...>" --note "<short description>"
   # Or for multi-line private keys / config files:
   allkey set-file <ENTRY_NAME> --file <path> --target "<restore_path>" --preset <preset>
   ```
   Once they confirm it is stored, re-run `allkey list --json` / `allkey_list` and continue.
+
+- **If the human wants to inspect or copy a secret themselves**: guide them to run `allkey copy <NAME>` (clipboard + 30s verified auto-clear) or `allkey reveal <NAME>` in their own local interactive terminal, or `allkey exec` for trusted human-run interactive apps/daemons. Never run `copy`, `reveal`, or `exec` from an AI agent.
 
 ---
 
@@ -142,7 +149,7 @@ When helping a user bootstrap a new macOS, Linux, or Windows machine:
 
 | Tool | Purpose (Strictly 0 Plaintext Output) |
 | --- | --- |
-| `allkey_list` | List vault entry metadata (`name`, `kind`, `preset`, `note`, `updated_at`) |
+| `allkey_list` | List vault entry metadata (`name`, `kind`, `has_secret`, `preset`, `account`, `url`, `note`, `updated_at`; supports `preset` & `query`) |
 | `allkey_scan` | Inventory local credential paths and permissions without reading file contents |
 | `allkey_presets` | Query the 8 built-in presets and standard environment variable templates |
 | `allkey_notes_list` | List unlocked Apple Notes or local directory metadata with candidate secret counts |

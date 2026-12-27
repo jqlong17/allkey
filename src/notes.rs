@@ -1,3 +1,4 @@
+use crate::clipboard::{ClipboardBackend, SystemClipboard};
 use crate::error::{AppError, Result};
 use crate::presets::infer_preset_for_key;
 use crate::vault::{validate_entry_name, EntryKind, VaultData, VaultEntry};
@@ -6,7 +7,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Internal parsed candidate (holds plaintext in memory until encrypted; zeroized on drop).
@@ -216,6 +216,8 @@ pub fn parse_notes_text(raw: &str, existing_vault: Option<&VaultData>) -> Vec<Pa
                         .entry(v.clone())
                         .or_insert_with(|| k.clone());
                     existing_occupied.insert(k.clone(), v.clone());
+                } else {
+                    existing_occupied.insert(k.clone(), String::new());
                 }
             } else {
                 existing_occupied.insert(k.clone(), String::new());
@@ -294,178 +296,21 @@ pub fn apply_parsed_notes_to_vault(vault: &mut VaultData, items: &[ParsedNoteSec
 // ---------------------------------------------------------------------------
 
 pub fn read_clipboard_text() -> Result<Zeroizing<String>> {
-    if let Ok(test_file) = std::env::var("ALLKEY_TEST_CLIPBOARD_FILE") {
-        if !test_file.trim().is_empty() {
-            let content = fs::read_to_string(&test_file).map_err(|e| {
-                AppError::io(&format!("Failed reading test clipboard file {test_file}"), e)
-            })?;
-            return Ok(Zeroizing::new(content));
-        }
-    }
+    read_clipboard_text_with(&SystemClipboard)
+}
 
-    #[cfg(target_os = "macos")]
-    {
-        let out = Command::new("pbpaste")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| AppError::command(format!("Failed invoking pbpaste: {e}")))?;
-        if !out.status.success() {
-            return Err(AppError::command("pbpaste failed to read macOS clipboard"));
-        }
-        let s = String::from_utf8(out.stdout)
-            .map_err(|_| AppError::invalid_input("Clipboard does not contain valid UTF-8 text"))?;
-        return Ok(Zeroizing::new(s));
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let out = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Get-Clipboard -Raw",
-            ])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| AppError::command(format!("Failed invoking PowerShell Get-Clipboard: {e}")))?;
-        if !out.status.success() {
-            return Err(AppError::command("PowerShell Get-Clipboard failed"));
-        }
-        let s = String::from_utf8(out.stdout)
-            .map_err(|_| AppError::invalid_input("Clipboard does not contain valid UTF-8 text"))?;
-        return Ok(Zeroizing::new(s));
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let candidates: &[(&str, &[&str])] = if std::env::var("WAYLAND_DISPLAY").is_ok() {
-            &[
-                ("wl-paste", &["--no-newline"]),
-                ("xclip", &["-o", "-selection", "clipboard"]),
-                ("xsel", &["--clipboard", "--output"]),
-            ]
-        } else {
-            &[
-                ("xclip", &["-o", "-selection", "clipboard"]),
-                ("xsel", &["--clipboard", "--output"]),
-                ("wl-paste", &["--no-newline"]),
-            ]
-        };
-
-        for (bin, args) in candidates {
-            if let Ok(out) = Command::new(bin).args(*args).stdin(Stdio::null()).output() {
-                if out.status.success() {
-                    let s = String::from_utf8(out.stdout).map_err(|_| {
-                        AppError::invalid_input("Clipboard does not contain valid UTF-8 text")
-                    })?;
-                    return Ok(Zeroizing::new(s));
-                }
-            }
-        }
-        Err(AppError::command(
-            "Unable to read Linux clipboard. Install `wl-clipboard` (Wayland) or `xclip`/`xsel` (X11), or pipe via `--stdin` / `--file`.",
-        ))
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-    {
-        Err(AppError::command(
-            "Clipboard reading is not supported on this OS; use --stdin or --file instead.",
-        ))
-    }
+pub fn read_clipboard_text_with(backend: &dyn ClipboardBackend) -> Result<Zeroizing<String>> {
+    Ok(backend
+        .read_text()?
+        .unwrap_or_else(|| Zeroizing::new(String::new())))
 }
 
 pub fn clear_clipboard() -> Result<()> {
-    if let Ok(test_file) = std::env::var("ALLKEY_TEST_CLIPBOARD_FILE") {
-        if !test_file.trim().is_empty() {
-            fs::write(&test_file, b"").map_err(|e| {
-                AppError::io(&format!("Failed clearing test clipboard file {test_file}"), e)
-            })?;
-            return Ok(());
-        }
-    }
+    clear_clipboard_with(&SystemClipboard)
+}
 
-    #[cfg(target_os = "macos")]
-    {
-        let mut child = Command::new("pbcopy")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| AppError::command(format!("Failed invoking pbcopy: {e}")))?;
-        drop(child.stdin.take());
-        let status = child
-            .wait()
-            .map_err(|e| AppError::command(format!("Failed waiting on pbcopy: {e}")))?;
-        if status.success() {
-            return Ok(());
-        }
-        return Err(AppError::command("pbcopy failed to clear clipboard"));
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let status = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Set-Clipboard -Value ''",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|e| AppError::command(format!("Failed clearing Windows clipboard: {e}")))?;
-        if status.success() {
-            return Ok(());
-        }
-        return Err(AppError::command("Set-Clipboard failed"));
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        if std::env::var("WAYLAND_DISPLAY").is_ok() {
-            if let Ok(status) = Command::new("wl-copy")
-                .arg("--clear")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-            {
-                if status.success() {
-                    return Ok(());
-                }
-            }
-        }
-        for (bin, args) in [
-            ("xclip", &["-i", "-selection", "clipboard"][..]),
-            ("xsel", &["--clipboard", "--clear"][..]),
-            ("wl-copy", &["--clear"][..]),
-        ] {
-            if let Ok(mut child) = Command::new(bin)
-                .args(args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                drop(child.stdin.take());
-                if let Ok(status) = child.wait() {
-                    if status.success() {
-                        return Ok(());
-                    }
-                }
-            }
-        }
-        Err(AppError::command("Unable to clear Linux clipboard"))
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-    {
-        Ok(())
-    }
+pub fn clear_clipboard_with(backend: &dyn ClipboardBackend) -> Result<()> {
+    backend.clear()
 }
 
 pub fn read_notes_from_stdin() -> Result<Zeroizing<String>> {
@@ -560,8 +405,8 @@ pub fn confirm_notes_import_interactive(count: usize) -> Result<bool> {
 
 pub fn print_masked_preview_table(items: &[MaskedNoteItem]) {
     println!(
-        "{:<24} {:<11} {:<20} {}",
-        "NAME", "PRESET", "MASKED", "NOTE"
+        "{:<24} {:<11} {:<20} NOTE",
+        "NAME", "PRESET", "MASKED"
     );
     println!("{}", "-".repeat(78));
     for item in items {

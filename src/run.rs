@@ -1,12 +1,13 @@
 use crate::error::{AppError, Result};
 use crate::vault::{EntryKind, VaultData};
 use base64::Engine;
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::thread;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const MIN_REDACT_LEN: usize = 6;
 pub const STREAM_CHUNK_SIZE: usize = 4096;
@@ -79,10 +80,11 @@ fn collect_encoded_variants(val: &str) -> Vec<String> {
 }
 
 impl Redactor {
-    pub fn from_env_map(secrets: &BTreeMap<String, String>) -> Self {
+    pub fn from_env_map<S: AsRef<str>>(secrets: &BTreeMap<String, S>) -> Self {
         // Process longer raw secrets first so shared patterns prefer the most specific key name.
-        let mut entries: Vec<(&String, &String)> = secrets
+        let mut entries: Vec<(&String, &str)> = secrets
             .iter()
+            .map(|(k, v)| (k, v.as_ref()))
             .filter(|(_, val)| val.len() >= MIN_REDACT_LEN)
             .collect();
         entries.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(b.0)));
@@ -202,19 +204,21 @@ impl Redactor {
 }
 
 /// Collect KV entries matching `-k`, `--preset`, or `--all` from the decrypted vault.
+/// All returned secret values are wrapped in `Zeroizing<String>` so early error paths
+/// and scope exits automatically scrub plaintext memory.
 pub fn select_secrets(
     vault: &VaultData,
     keys: &[String],
     presets: &[String],
     all: bool,
-) -> Result<BTreeMap<String, String>> {
+) -> Result<BTreeMap<String, Zeroizing<String>>> {
     let mut selected = BTreeMap::new();
 
     if all {
         for (name, entry) in &vault.entries {
             if entry.kind == EntryKind::Kv {
                 if let Some(val) = &entry.value {
-                    selected.insert(name.clone(), val.clone());
+                    selected.insert(name.clone(), Zeroizing::new(val.clone()));
                 }
             }
         }
@@ -231,7 +235,7 @@ pub fn select_secrets(
                     .unwrap_or(false)
             {
                 if let Some(val) = &entry.value {
-                    selected.insert(name.clone(), val.clone());
+                    selected.insert(name.clone(), Zeroizing::new(val.clone()));
                 }
             }
         }
@@ -246,9 +250,12 @@ pub fn select_secrets(
                 "Entry '{key}' is a file entry, not an environment variable key-value secret"
             )));
         }
-        if let Some(val) = &entry.value {
-            selected.insert(key.clone(), val.clone());
-        }
+        let val = entry.value.as_ref().ok_or_else(|| {
+            AppError::invalid_input(format!(
+                "Entry '{key}' is a metadata-only entry with no secret value"
+            ))
+        })?;
+        selected.insert(key.clone(), Zeroizing::new(val.clone()));
     }
 
     Ok(selected)
@@ -256,8 +263,11 @@ pub fn select_secrets(
 
 /// Execute a command with selected secrets injected into child env vars,
 /// while streaming & redacting stdout and stderr in real time.
-pub fn run_with_redaction(
-    vault: impl std::borrow::Borrow<VaultData>,
+///
+/// Accepts `V: Borrow<VaultData>` so CLI callers can transfer ownership and immediately
+/// drop + zeroize all unselected secrets BEFORE spawning the child process.
+pub fn run_with_redaction<V: Borrow<VaultData>>(
+    vault: V,
     keys: &[String],
     presets: &[String],
     all: bool,
@@ -269,9 +279,10 @@ pub fn run_with_redaction(
         ));
     }
 
-    let mut env_secrets = select_secrets(vault.borrow(), keys, presets, all)?;
-    // The CLI gives us ownership. Release unrelated entries before starting a long-lived child.
+    let env_secrets = select_secrets(vault.borrow(), keys, presets, all)?;
+    // Immediately drop decrypted vault so unselected secrets leave memory before spawning the child.
     drop(vault);
+
     let redactor = Arc::new(Redactor::from_env_map(&env_secrets));
 
     let mut cmd = Command::new(&command[0]);
@@ -280,13 +291,10 @@ pub fn run_with_redaction(
         cmd.args(&command[1..]);
     }
     for (k, v) in &env_secrets {
-        cmd.env(k, v);
+        cmd.env(k, v.as_str());
     }
-    // Zeroize local map values now that Command holds them
-    for v in env_secrets.values_mut() {
-        v.zeroize();
-    }
-    env_secrets.clear();
+    // Immediately drop and zeroize local Zeroizing map now that Command holds its env copy.
+    drop(env_secrets);
 
     cmd.stdin(Stdio::inherit())
         .stdout(Stdio::piped())
@@ -295,8 +303,9 @@ pub fn run_with_redaction(
     let mut child = cmd.spawn().map_err(|e| {
         AppError::command(format!("Failed to spawn '{}': {e}", command[0]))
     })?;
-
+    // Release parent Command environment copy immediately after spawn.
     drop(cmd);
+
     let child_stdout = child.stdout.take();
     let child_stderr = child.stderr.take();
 
@@ -322,6 +331,67 @@ pub fn run_with_redaction(
     let _ = err_handle.join();
 
     Ok(status.code().unwrap_or(1))
+}
+
+/// Execute a trusted command directly with selected secrets injected into env and
+/// NO stdout/stderr redaction pipes (`stdin/stdout/stderr` inherited directly).
+///
+/// - On Unix, replaces the current process via `CommandExt::exec()` (same PID, zero wrapper process).
+/// - On Windows, spawns directly with inherited stdio, immediately drops `Command`, and waits for exit code.
+///
+/// Always drops `vault` and removes `ALLKEY_PASSPHRASE` before launching the target program.
+pub fn exec_direct<V: Borrow<VaultData>>(
+    vault: V,
+    keys: &[String],
+    presets: &[String],
+    all: bool,
+    command: &[String],
+) -> Result<i32> {
+    if command.is_empty() {
+        return Err(AppError::invalid_input(
+            "Missing command. Usage: allkey exec --preset ai -- <COMMAND> [ARGS...]",
+        ));
+    }
+
+    let env_secrets = select_secrets(vault.borrow(), keys, presets, all)?;
+    // Immediately drop decrypted vault so unselected secrets leave memory before exec/spawn.
+    drop(vault);
+
+    let mut cmd = Command::new(&command[0]);
+    cmd.env_remove("ALLKEY_PASSPHRASE");
+    if command.len() > 1 {
+        cmd.args(&command[1..]);
+    }
+    for (k, v) in &env_secrets {
+        cmd.env(k, v.as_str());
+    }
+    drop(env_secrets);
+
+    cmd.stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = cmd.exec();
+        Err(AppError::command(format!(
+            "Failed to exec '{}': {err}",
+            command[0]
+        )))
+    }
+
+    #[cfg(not(unix))]
+    {
+        let mut child = cmd.spawn().map_err(|e| {
+            AppError::command(format!("Failed to spawn '{}': {e}", command[0]))
+        })?;
+        drop(cmd);
+        let status = child
+            .wait()
+            .map_err(|e| AppError::command(format!("Failed waiting for child process: {e}")))?;
+        Ok(status.code().unwrap_or(1))
+    }
 }
 
 /// Bounded sliding-window streaming redactor:
@@ -505,5 +575,121 @@ mod tests {
         assert!(!text.contains("abcdef"));
         assert!(text.contains("[REDACTED:LONG_KEY]"));
         assert!(text.contains("[REDACTED:SHORT_KEY]"));
+    }
+
+    #[test]
+    fn test_select_secrets_skips_metadata_only_for_all_and_preset_but_rejects_explicit_key() {
+        use crate::vault::VaultEntry;
+
+        let mut vault = VaultData::new();
+        vault.entries.insert(
+            "REAL_API_KEY".to_string(),
+            VaultEntry::new_kv("sk-real-value-123".to_string(), Some("ai".into()), None),
+        );
+        vault.entries.insert(
+            "AI_DASHBOARD_INFO".to_string(),
+            VaultEntry::new_kv_with_meta(
+                None,
+                Some("ai".into()),
+                Some("dev@example.com".into()),
+                Some("https://platform.example.com".into()),
+                Some("console login info".into()),
+            ),
+        );
+
+        let all_selected = select_secrets(&vault, &[], &[], true).unwrap();
+        assert_eq!(all_selected.len(), 1);
+        assert!(all_selected.contains_key("REAL_API_KEY"));
+
+        let preset_selected = select_secrets(&vault, &[], &["ai".to_string()], false).unwrap();
+        assert_eq!(preset_selected.len(), 1);
+        assert!(preset_selected.contains_key("REAL_API_KEY"));
+
+        let err = select_secrets(&vault, &["AI_DASHBOARD_INFO".to_string()], &[], false)
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+    }
+
+    #[test]
+    fn test_vault_is_dropped_before_child_launch_in_run_and_exec() {
+        use crate::vault::VaultEntry;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct TrackedVault {
+            inner: VaultData,
+            dropped: Arc<AtomicBool>,
+            marker: Option<std::path::PathBuf>,
+        }
+
+        impl Borrow<VaultData> for TrackedVault {
+            fn borrow(&self) -> &VaultData {
+                &self.inner
+            }
+        }
+
+        impl Drop for TrackedVault {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+                if let Some(ref p) = self.marker {
+                    let _ = std::fs::write(p, b"dropped");
+                }
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("vault-dropped.flag");
+
+        let mut data = VaultData::new();
+        data.entries.insert(
+            "TEST_KEY".to_string(),
+            VaultEntry::new_kv("secret-value-123456".to_string(), Some("ai".into()), None),
+        );
+
+        // 1. Prove `run_with_redaction` drops vault BEFORE child runs
+        let dropped_run = Arc::new(AtomicBool::new(false));
+        let tracked = TrackedVault {
+            inner: data.clone(),
+            dropped: Arc::clone(&dropped_run),
+            marker: Some(marker.clone()),
+        };
+        #[cfg(unix)]
+        let check_cmd = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            format!("test -f '{}'", marker.display()),
+        ];
+        #[cfg(windows)]
+        let check_cmd = vec![
+            "powershell.exe".to_string(),
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-Command".to_string(),
+            format!("if (Test-Path '{}') {{ exit 0 }} else {{ exit 1 }}", marker.display()),
+        ];
+        let code = run_with_redaction(tracked, &["TEST_KEY".into()], &[], false, &check_cmd)
+            .unwrap();
+        assert_eq!(code, 0, "marker file must already exist when child starts");
+        assert!(dropped_run.load(Ordering::SeqCst));
+
+        // 2. Prove `exec_direct` drops vault BEFORE invoking exec/spawn (even when binary is missing)
+        let dropped_exec = Arc::new(AtomicBool::new(false));
+        let tracked_exec = TrackedVault {
+            inner: data,
+            dropped: Arc::clone(&dropped_exec),
+            marker: None,
+        };
+        let err = exec_direct(
+            tracked_exec,
+            &["TEST_KEY".into()],
+            &[],
+            false,
+            &["/nonexistent-allkey-exec-probe-binary".to_string()],
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "command_error");
+        assert!(
+            dropped_exec.load(Ordering::SeqCst),
+            "vault must be dropped before exec/spawn attempt"
+        );
     }
 }

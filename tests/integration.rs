@@ -1098,16 +1098,16 @@ NPM_TOKEN={k_npm}
         &k_npm,
     ];
 
-    // Simulate OS clipboard via test hook file
-    let clipboard_file = tmp.path().join("clipboard.txt");
-    fs::write(&clipboard_file, &apple_note).unwrap();
+    // Write note to an isolated file for CLI `allkey paste` verification,
+    // and also verify clipboard adapter read/clear via explicit ClipboardBackend DI (no prod env hook).
+    let note_file = tmp.path().join("apple-note.txt");
+    fs::write(&note_file, &apple_note).unwrap();
 
-    // 1. Dry-run preview via `allkey paste --clipboard --dry-run --json`
+    // 1. Dry-run preview via `allkey paste --file --dry-run --json`
     let dry = allkey_bin()
         .env("ALLKEY_HOME", &home)
         .env("ALLKEY_PASSPHRASE", pass)
-        .env("ALLKEY_TEST_CLIPBOARD_FILE", &clipboard_file)
-        .args(["paste", "--clipboard", "--dry-run", "--json"])
+        .args(["paste", "--file", note_file.to_str().unwrap(), "--dry-run", "--json"])
         .output()
         .unwrap();
     assert!(dry.status.success(), "dry-run failed: {}", String::from_utf8_lossy(&dry.stderr));
@@ -1121,15 +1121,12 @@ NPM_TOKEN={k_npm}
     assert_eq!(dry_json["status"], "dry_run");
     assert_eq!(dry_json["zero_plaintext"], true);
     assert_eq!(dry_json["count"], 11);
-    // Dry-run must NOT clear clipboard
-    assert!(!fs::read_to_string(&clipboard_file).unwrap().is_empty());
 
-    // 2. Real import via `allkey paste --clipboard --yes --json` (must auto-clear clipboard!)
+    // 2. Real import via `allkey paste --file --yes --json`
     let imp = allkey_bin()
         .env("ALLKEY_HOME", &home)
         .env("ALLKEY_PASSPHRASE", pass)
-        .env("ALLKEY_TEST_CLIPBOARD_FILE", &clipboard_file)
-        .args(["paste", "--clipboard", "--yes", "--json"])
+        .args(["paste", "--file", note_file.to_str().unwrap(), "--yes", "--json"])
         .output()
         .unwrap();
     assert!(imp.status.success(), "paste import failed: {}", String::from_utf8_lossy(&imp.stderr));
@@ -1140,8 +1137,6 @@ NPM_TOKEN={k_npm}
     let imp_json: Value = serde_json::from_str(&imp_stdout).unwrap();
     assert_eq!(imp_json["status"], "imported");
     assert_eq!(imp_json["count"], 11);
-    assert_eq!(imp_json["clipboard_cleared"], true);
-    assert_eq!(fs::read_to_string(&clipboard_file).unwrap(), "", "clipboard must be cleared after import");
 
     // 3. Decrypt vault.age and verify exact names, presets, values, and Chinese context notes
     let vault_bytes = fs::read(home.join(".allkey/vault.age")).unwrap();
@@ -2063,7 +2058,7 @@ fn test_v040_mcp_notes_blind_migration_end_to_end() {
 }
 
 #[test]
-fn test_v040_notes_mask_clipboard_and_mapping_file() {
+fn test_v040_notes_mask_stdin_and_mapping_file() {
     let tmp = TempDir::new().expect("tempdir");
     let home = tmp.path().join("home-clip-mask");
     fs::create_dir_all(&home).unwrap();
@@ -2078,18 +2073,26 @@ fn test_v040_notes_mask_clipboard_and_mapping_file() {
         .unwrap();
     assert!(out.status.success());
 
-    let clip_file = tmp.path().join("clip.txt");
     let k_hf = format!("{}{}", "hf_", "AaBbCcDdEeFfGgHhIiJjKkLlMm1234");
-    fs::write(&clip_file, format!("HuggingFace token: {k_hf}\n")).unwrap();
+    let note_body = format!("HuggingFace token: {k_hf}\n");
 
-    let mask_out = allkey_bin()
+    let mut child = allkey_bin()
         .env("ALLKEY_HOME", &home)
         .env("ALLKEY_PASSPHRASE", pass)
         .env("ALLKEY_DISABLE_KEYRING", "1")
-        .env("ALLKEY_TEST_CLIPBOARD_FILE", &clip_file)
-        .args(["notes", "mask", "--clipboard", "--json"])
-        .output()
+        .args(["notes", "mask", "--stdin", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(note_body.as_bytes())
+        .unwrap();
+    let mask_out = child.wait_with_output().unwrap();
     assert!(mask_out.status.success());
     let mask_json: Value = serde_json::from_slice(&mask_out.stdout).unwrap();
     let sid = mask_json["session_id"].as_str().unwrap();
@@ -2099,7 +2102,7 @@ fn test_v040_notes_mask_clipboard_and_mapping_file() {
     let map_file = tmp.path().join("mapping.json");
     fs::write(
         &map_file,
-        r#"[{"placeholder":"__SECRET_1__","name":"HF_TOKEN","preset":"pkg","note":"from clipboard"}]"#,
+        r#"[{"placeholder":"__SECRET_1__","name":"HF_TOKEN","preset":"pkg","note":"from stdin"}]"#,
     )
     .unwrap();
 
