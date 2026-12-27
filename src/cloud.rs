@@ -18,6 +18,15 @@ use zeroize::{Zeroize, Zeroizing};
 
 const AGE_HEADER: &[u8] = b"age-encryption.org/v1\n";
 
+/// Build a child `Command` with `ALLKEY_PASSPHRASE` unconditionally stripped so external
+/// cloud/sync helpers (`git`, `gh`, `curl`, `security`, `secret-tool`, `powershell`) never
+/// inherit the vault master passphrase from the parent environment.
+fn clean_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.env_remove("ALLKEY_PASSPHRASE");
+    cmd
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct CloudActionReport {
     pub provider: String,
@@ -1057,7 +1066,7 @@ fn resolve_or_create_github_repo(
 }
 
 fn gh_authenticated_login() -> Option<String> {
-    let out = Command::new("gh")
+    let out = clean_command("gh")
         .args(["api", "user", "--jq", ".login"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -1075,7 +1084,7 @@ fn gh_authenticated_login() -> Option<String> {
 }
 
 fn gh_repo_clone_url(slug: &str) -> String {
-    if let Ok(out) = Command::new("gh")
+    if let Ok(out) = clean_command("gh")
         .args(["config", "get", "git_protocol"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -1089,7 +1098,7 @@ fn gh_repo_clone_url(slug: &str) -> String {
 }
 
 fn ensure_private_repo_via_gh(slug: &str) -> Result<()> {
-    let view = Command::new("gh")
+    let view = clean_command("gh")
         .args(["repo", "view", slug, "--json", "isPrivate"])
         .stdin(Stdio::null())
         .output()
@@ -1110,7 +1119,7 @@ fn ensure_private_repo_via_gh(slug: &str) -> Result<()> {
     }
 
     // Repo does not exist yet — create strictly as --private!
-    let create = Command::new("gh")
+    let create = clean_command("gh")
         .args([
             "repo",
             "create",
@@ -1165,7 +1174,7 @@ fn github_api_request(
     body_json: Option<&str>,
 ) -> Result<(u16, String)> {
     validate_no_newlines(token, "GITHUB_TOKEN")?;
-    let mut cmd = Command::new(curl_bin());
+    let mut cmd = clean_command(curl_bin());
     cmd.args([
         "-sS",
         "-K",
@@ -1299,7 +1308,7 @@ fn apply_git_auth_env(cmd: &mut Command, remote_url: &str, token_opt: Option<&st
 
 fn prepare_git_clone(repo_dir: &Path, remote_url: &str, token_opt: Option<&str>) -> Result<()> {
     if repo_dir.join(".git").is_dir() {
-        let current_remote = Command::new("git")
+        let current_remote = clean_command("git")
             .current_dir(repo_dir)
             .args(["remote", "get-url", "origin"])
             .stdin(Stdio::null())
@@ -1309,7 +1318,7 @@ fn prepare_git_clone(repo_dir: &Path, remote_url: &str, token_opt: Option<&str>)
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
 
         if current_remote.as_deref() == Some(remote_url) {
-            let mut pull = Command::new("git");
+            let mut pull = clean_command("git");
             pull.current_dir(repo_dir)
                 .args(["pull", "--rebase", "--autostash"])
                 .stdin(Stdio::null());
@@ -1325,7 +1334,7 @@ fn prepare_git_clone(repo_dir: &Path, remote_url: &str, token_opt: Option<&str>)
         ensure_dir_secure(parent)?;
     }
 
-    let mut clone = Command::new("git");
+    let mut clone = clean_command("git");
     clone.args(["clone", remote_url]).arg(repo_dir).stdin(Stdio::null());
     apply_git_auth_env(&mut clone, remote_url, token_opt);
     let out = clone
@@ -1342,27 +1351,27 @@ fn prepare_git_clone(repo_dir: &Path, remote_url: &str, token_opt: Option<&str>)
 }
 
 fn ensure_git_repo_defaults(repo_dir: &Path) -> Result<()> {
-    let has_name = Command::new("git")
+    let has_name = clean_command("git")
         .current_dir(repo_dir)
         .args(["config", "user.name"])
         .output()
         .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
         .unwrap_or(false);
     if !has_name {
-        let _ = Command::new("git")
+        let _ = clean_command("git")
             .current_dir(repo_dir)
             .args(["config", "user.name", "allkey-sync"])
             .status();
     }
 
-    let has_email = Command::new("git")
+    let has_email = clean_command("git")
         .current_dir(repo_dir)
         .args(["config", "user.email"])
         .output()
         .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
         .unwrap_or(false);
     if !has_email {
-        let _ = Command::new("git")
+        let _ = clean_command("git")
             .current_dir(repo_dir)
             .args(["config", "user.email", "allkey-sync@users.noreply.github.com"])
             .status();
@@ -1376,7 +1385,7 @@ fn ensure_git_repo_defaults(repo_dir: &Path) -> Result<()> {
 }
 
 fn git_has_unpushed_commits(repo_dir: &Path) -> bool {
-    let out = Command::new("git")
+    let out = clean_command("git")
         .current_dir(repo_dir)
         .args(["status", "--porcelain=v1", "-b"])
         .stdin(Stdio::null())
@@ -1395,7 +1404,7 @@ fn git_commit_and_push(repo_dir: &Path, remote_url: &str, token_opt: Option<&str
     if repo_dir.join(".gitattributes").is_file() {
         add_args.push(".gitattributes");
     }
-    let add = Command::new("git")
+    let add = clean_command("git")
         .current_dir(repo_dir)
         .args(&add_args)
         .stdin(Stdio::null())
@@ -1409,7 +1418,7 @@ fn git_commit_and_push(repo_dir: &Path, remote_url: &str, token_opt: Option<&str
     }
 
     // Only commit if staged changes exist
-    let diff_cached = Command::new("git")
+    let diff_cached = clean_command("git")
         .current_dir(repo_dir)
         .args(["diff", "--cached", "--quiet"])
         .stdin(Stdio::null())
@@ -1418,7 +1427,7 @@ fn git_commit_and_push(repo_dir: &Path, remote_url: &str, token_opt: Option<&str
         .unwrap_or(false);
 
     if !diff_cached {
-        let commit = Command::new("git")
+        let commit = clean_command("git")
             .current_dir(repo_dir)
             .args(["commit", "-m", "chore(allkey): sync encrypted vault.age"])
             .stdin(Stdio::null())
@@ -1432,7 +1441,7 @@ fn git_commit_and_push(repo_dir: &Path, remote_url: &str, token_opt: Option<&str
         }
     }
 
-    let mut push = Command::new("git");
+    let mut push = clean_command("git");
     push.current_dir(repo_dir)
         .args(["push", "-u", "origin", "HEAD"])
         .stdin(Stdio::null());
@@ -1501,7 +1510,7 @@ fn curl_webdav_auth_config(user: &str, password: &str) -> Zeroizing<String> {
 }
 
 fn webdav_mkcol(dir_url: &str, user: &str, password: &str) -> Result<u16> {
-    let mut child = Command::new(curl_bin())
+    let mut child = clean_command(curl_bin())
         .args([
             "-sS",
             "-K",
@@ -1563,7 +1572,7 @@ fn webdav_ensure_parent_collection(file_url: &str, user: &str, password: &str) -
 fn webdav_put_file(url: &str, user: &str, password: &str, local_vault: &Path) -> Result<()> {
     webdav_ensure_parent_collection(url, user, password)?;
 
-    let mut child = Command::new(curl_bin())
+    let mut child = clean_command(curl_bin())
         .args(["-sS", "-K", "-", "-X", "PUT", "--upload-file"])
         .arg(local_vault)
         .args([
@@ -1616,7 +1625,7 @@ fn webdav_get_bytes(url: &str, user: &str, password: &str) -> Result<Option<Vec<
     let ts = Utc::now().timestamp_nanos_opt().unwrap_or(0);
     let tmp_path = dir.join(format!(".webdav-pull.{}.{}.tmp", std::process::id(), ts));
 
-    let mut child = Command::new(curl_bin())
+    let mut child = clean_command(curl_bin())
         .args(["-sS", "-K", "-", "-X", "GET", "--max-time", "30", "-o"])
         .arg(&tmp_path)
         .args(["-w", "%{http_code}", url])
@@ -1665,7 +1674,7 @@ fn webdav_remote_is_newer(url: &str, user: &str, password: &str, local_vault: &P
     let Ok(local_mtime) = fs::metadata(local_vault).and_then(|m| m.modified()) else {
         return false;
     };
-    let Ok(mut child) = Command::new(curl_bin())
+    let Ok(mut child) = clean_command(curl_bin())
         .args(["-sS", "-K", "-", "-I", "--max-time", "15", url])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1852,7 +1861,7 @@ fn clear_webdav_password(url: &str, user: &str) -> Result<()> {
     let account = webdav_account_id(url, user);
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("/usr/bin/security")
+        let _ = clean_command("/usr/bin/security")
             .args([
                 "delete-generic-password",
                 "-s",
@@ -1867,7 +1876,7 @@ fn clear_webdav_password(url: &str, user: &str) -> Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = Command::new("secret-tool")
+        let _ = clean_command("secret-tool")
             .args(["clear", "service", "allkey-cloud-webdav", "account", &account])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1897,7 +1906,7 @@ fn store_webdav_macos_keychain(account: &str, password: &str) -> Result<()> {
         "add-generic-password -U -s allkey-cloud-webdav -a \"{account}\" -X {}\n",
         *hex_pw
     ));
-    let mut child = Command::new("/usr/bin/security")
+    let mut child = clean_command("/usr/bin/security")
         .arg("-i")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -1921,7 +1930,7 @@ fn store_webdav_macos_keychain(account: &str, password: &str) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 fn load_webdav_macos_keychain(account: &str) -> Result<Option<Zeroizing<String>>> {
-    let out = Command::new("/usr/bin/security")
+    let out = clean_command("/usr/bin/security")
         .args([
             "find-generic-password",
             "-s",
@@ -1942,7 +1951,7 @@ fn load_webdav_macos_keychain(account: &str) -> Result<Option<Zeroizing<String>>
 
 #[cfg(target_os = "linux")]
 fn store_webdav_linux_secret_tool(account: &str, password: &str) -> Result<()> {
-    let mut child = Command::new("secret-tool")
+    let mut child = clean_command("secret-tool")
         .args([
             "store",
             "--label=allkey cloud webdav",
@@ -1973,7 +1982,7 @@ fn store_webdav_linux_secret_tool(account: &str, password: &str) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 fn load_webdav_linux_secret_tool(account: &str) -> Result<Option<Zeroizing<String>>> {
-    let out = Command::new("secret-tool")
+    let out = clean_command("secret-tool")
         .args(["lookup", "service", "allkey-cloud-webdav", "account", account])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -2000,7 +2009,7 @@ fn store_webdav_windows_dpapi(account: &str, password: &str) -> Result<()> {
     let script = "$pw = [Console]::In.ReadToEnd(); \
         $sec = ConvertTo-SecureString -String $pw -AsPlainText -Force; \
         ConvertFrom-SecureString -SecureString $sec";
-    let mut child = Command::new("powershell")
+    let mut child = clean_command("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2054,7 +2063,7 @@ fn load_webdav_windows_dpapi(account: &str) -> Result<Option<Zeroizing<String>>>
         $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec); \
         try { [Console]::Out.Write([Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)) } \
         finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }";
-    let mut child = Command::new("powershell")
+    let mut child = clean_command("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -23,7 +23,7 @@ use crate::notes_blind::{
 use crate::paths::{
     expand_tilde_path, load_config, resolve_vault_path, save_config, AllkeyConfig,
 };
-use crate::presets::{find_preset, infer_preset_for_key, PRESETS};
+use crate::presets::{resolve_preset_arg, PRESETS};
 use crate::prompt::{load_for_exec, load_for_run, PromptMode};
 use crate::run::{exec_direct, run_with_redaction};
 use crate::scan::scan_local_credentials;
@@ -32,6 +32,7 @@ use crate::session::{
     DEFAULT_TTL_SECS,
 };
 use crate::sync::{sync_dir, sync_git, sync_ssh};
+use crate::ui::{execute_ui, DEFAULT_IDLE_TIMEOUT_SECS};
 use crate::update::{run_update, UpdateMethod, UpdateOptions};
 use crate::vault::{
     create_recovery_backup, default_recovery_path, load_vault, sanitize_terminal_display,
@@ -360,6 +361,15 @@ pub enum Commands {
     },
     /// Start native MCP (Model Context Protocol) stdio JSON-RPC 2.0 server (metadata-only, zero plaintext)
     Mcp,
+    /// Human-only: launch a local loopback-only Safari-Paper web console for visual credential management
+    Ui {
+        /// Print the local one-time URL without automatically opening the default browser
+        #[arg(long)]
+        no_open: bool,
+        /// Auto-lock and exit after N seconds of inactivity (30..=3600, default: 600)
+        #[arg(long, default_value_t = DEFAULT_IDLE_TIMEOUT_SECS)]
+        idle_timeout: u64,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1377,20 +1387,12 @@ pub fn execute(cli: Cli) -> Result<i32> {
             run_mcp_stdio(&vault_path)?;
             Ok(0)
         }
-    }
-}
 
-fn resolve_preset_arg(explicit: Option<&str>, entry_name: &str) -> Result<Option<String>> {
-    if let Some(p) = explicit {
-        let lower = p.to_ascii_lowercase();
-        if lower == "custom" || find_preset(&lower).is_some() {
-            return Ok(Some(lower));
-        }
-        return Err(AppError::invalid_input(format!(
-            "Unknown preset '{p}'. Valid presets: proxy, vpn, ssh, ai, github, cloudflare, email, pkg, apple-dev, custom"
-        )));
+        Commands::Ui {
+            no_open,
+            idle_timeout,
+        } => execute_ui(&vault_path, no_open, idle_timeout),
     }
-    Ok(infer_preset_for_key(entry_name).map(|s| s.to_string()))
 }
 
 fn print_auto_sync_outcome(cs: &AutoSyncOutcome) {
