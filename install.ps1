@@ -82,16 +82,6 @@
       throw "allkey install error: SHA-256 mismatch for $archive (expected $expected, got $actual)."
     }
 
-    Expand-Archive -Path $archivePath -DestinationPath $tmpDir -Force
-    $extracted = Join-Path $tmpDir "$asset.exe"
-    if (-not (Test-Path -Path $extracted -PathType Leaf)) {
-      throw "allkey install error: expected binary '$asset.exe' not found in archive."
-    }
-    $item = Get-Item -Path $extracted -Force
-    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-      throw "allkey install error: refusing symlink/reparse point '$asset.exe'."
-    }
-
     $installDir = (New-Item -ItemType Directory -Path $installDir -Force).FullName
     $dest = Join-Path $installDir 'allkey.exe'
     if (Test-Path -LiteralPath $dest) {
@@ -100,8 +90,22 @@
         throw "allkey install error: refusing directory or reparse point '$dest'."
       }
     }
-    $staged = Join-Path $installDir ('.allkey.tmp.' + [Guid]::NewGuid().ToString('N') + '.exe')
-    Copy-Item -LiteralPath $extracted -Destination $staged
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [IO.Compression.ZipFile]::OpenRead($archivePath)
+    try {
+      $entry = $zip.GetEntry("$asset.exe")
+      if ($null -eq $entry) {
+        throw "allkey install error: expected binary '$asset.exe' not found in archive."
+      }
+      $staged = Join-Path $installDir ('.allkey.tmp.' + [Guid]::NewGuid().ToString('N') + '.exe')
+      [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $staged)
+    } finally {
+      $zip.Dispose()
+    }
+    $item = Get-Item -LiteralPath $staged -Force
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+      throw "allkey install error: refusing symlink/reparse point '$asset.exe'."
+    }
 
     $ver = & $staged --version
     if ($LASTEXITCODE -ne 0 -or $ver -isnot [string] -or $ver -cnotmatch "^allkey $versionPattern$") {
