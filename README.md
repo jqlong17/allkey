@@ -45,9 +45,21 @@
 
 ## 30 秒上手体验
 
-### 第 1 步：下载单个程序文件（零依赖，开箱即用）
+### 第 1 步：一行安装单个程序文件（零依赖，自动校验 SHA-256）
 
-前往 [GitHub Releases](https://github.com/jqlong17/allkey/releases) 下载对应系统的压缩包，解压即可使用：
+```bash
+# macOS (Apple Silicon) / Linux (x86_64, ARM64) — 默认安装到 ~/.local/bin/allkey
+curl -q --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/jqlong17/allkey/main/install.sh | sh
+```
+
+```powershell
+# Windows (x86_64 PowerShell) — 默认安装到 %LOCALAPPDATA%\allkey\bin\allkey.exe
+irm https://raw.githubusercontent.com/jqlong17/allkey/main/install.ps1 | iex
+```
+
+> 可选环境变量：`ALLKEY_VERSION`（默认 `latest`，如 `v0.7.0`）、`ALLKEY_INSTALL_DIR`（自定义安装目录）。也可通过 Homebrew（`brew tap jqlong17/tap && brew install allkey`）或源码编译（`cargo build --release --locked`）安装。
+
+如果你更倾向手动下载，可前往 [GitHub Releases](https://github.com/jqlong17/allkey/releases) 获取对应系统的压缩包与 `SHA256SUMS.txt`：
 
 - **macOS (Apple Silicon)**：`allkey-macos-arm64.tar.gz`
 - **Linux (x86_64)**：`allkey-linux-x86_64.tar.gz`
@@ -55,11 +67,6 @@
 - **Windows (x86_64)**：`allkey-windows-x86_64.zip`
 
 ```bash
-# macOS / Linux 安装示例（也可通过 Homebrew：`brew tap jqlong17/tap && brew install allkey`，或源码编译：`cargo build --release --locked`）
-tar -xzf allkey-macos-arm64.tar.gz
-sudo mv allkey-macos-arm64 /usr/local/bin/allkey
-allkey --version
-
 # 后续一键更新（自动识别 Homebrew / Cargo / 独立二进制：Homebrew 走 `brew upgrade`，独立二进制走 SHA-256 校验直连更新）
 allkey update --check
 allkey update
