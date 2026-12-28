@@ -45,9 +45,21 @@ If you switch between multiple computers and use AI assistants every day, these 
 
 ## 30-Second Quickstart
 
-### Step 1: Download the Single Binary (Zero Dependencies)
+### Step 1: One-Line Install (Zero Dependencies, SHA-256 Verified)
 
-Grab the prebuilt package for your OS from [GitHub Releases](https://github.com/jqlong17/allkey/releases):
+```bash
+# macOS (Apple Silicon) / Linux (x86_64, ARM64) — installs to ~/.local/bin/allkey
+curl -fsSL https://raw.githubusercontent.com/jqlong17/allkey/main/install.sh | sh
+```
+
+```powershell
+# Windows (x86_64 PowerShell) — installs to %LOCALAPPDATA%\allkey\bin\allkey.exe
+irm https://raw.githubusercontent.com/jqlong17/allkey/main/install.ps1 | iex
+```
+
+> Optional environment variables: `ALLKEY_VERSION` (default `latest`, e.g. `v0.7.0`) and `ALLKEY_INSTALL_DIR` (custom target directory). You can also install via Homebrew (`brew tap jqlong17/tap && brew install allkey`) or build from source (`cargo build --release --locked`).
+
+If you prefer manual download, grab the prebuilt package and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/jqlong17/allkey/releases):
 
 - **macOS (Apple Silicon)**: `allkey-macos-arm64.tar.gz`
 - **Linux (x86_64)**: `allkey-linux-x86_64.tar.gz`
@@ -55,11 +67,6 @@ Grab the prebuilt package for your OS from [GitHub Releases](https://github.com/
 - **Windows (x86_64)**: `allkey-windows-x86_64.zip`
 
 ```bash
-# macOS / Linux example (or via Homebrew: `brew tap jqlong17/tap && brew install allkey`, or build from source: `cargo build --release --locked`)
-tar -xzf allkey-macos-arm64.tar.gz
-sudo mv allkey-macos-arm64 /usr/local/bin/allkey
-allkey --version
-
 # Self-update anytime (auto-detects Homebrew Cellar -> `brew upgrade`, Cargo -> `cargo install` hint, or standalone binary -> SHA-256 verified GitHub Release atomic swap)
 allkey update --check
 allkey update
