@@ -1,7 +1,7 @@
 #!/bin/sh
 # One-line installer for allkey (macOS Apple Silicon & Linux x86_64/ARM64).
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/jqlong17/allkey/main/install.sh | sh
+#   curl -q --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/jqlong17/allkey/main/install.sh | sh
 #
 # Optional environment variables:
 #   ALLKEY_VERSION      Release version to install (e.g. v0.7.0 or 0.7.0; default: latest)
@@ -17,24 +17,7 @@ err() {
 }
 
 download() {
-  url="$1"
-  dest="$2"
-  case "$url" in
-    https://*) ;;
-    *) err "refusing non-HTTPS URL: $url" ;;
-  esac
-
-  if command -v curl >/dev/null 2>&1; then
-    curl --proto '=https' --tlsv1.2 -fsSL "$url" -o "$dest"
-  elif command -v wget >/dev/null 2>&1; then
-    if wget --help 2>&1 | grep -q -- '--https-only'; then
-      wget --https-only --secure-protocol=TLSv1_2 -qO "$dest" "$url"
-    else
-      wget -qO "$dest" "$url"
-    fi
-  else
-    err "curl or wget is required"
-  fi
+  curl -q --proto '=https' --tlsv1.2 -fsSL "$1" -o "$2"
 }
 
 sha256_file() {
@@ -72,34 +55,29 @@ detect_asset() {
   esac
 }
 
-resolve_base_url() {
-  version="${ALLKEY_VERSION:-latest}"
-  if [ "$version" = "latest" ]; then
-    printf 'https://github.com/%s/releases/latest/download' "$REPO"
-    return
-  fi
-
-  case "$version" in
-    v*) tag="$version" ;;
-    *) tag="v${version}" ;;
-  esac
-
-  printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' \
-    || err "invalid ALLKEY_VERSION: $version (expected e.g. v0.7.0 or latest)"
-
-  printf 'https://github.com/%s/releases/download/%s' "$REPO" "$tag"
+is_version() {
+  printf '%s\n' "$1" | awk 'NR != 1 || !/^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$/ { exit 1 }'
 }
 
 main() {
   asset="$(detect_asset)"
   archive="${asset}.tar.gz"
-  base_url="$(resolve_base_url)"
   install_dir="${ALLKEY_INSTALL_DIR:-${HOME}/.local/bin}"
   [ -n "$install_dir" ] || err "ALLKEY_INSTALL_DIR cannot be empty"
 
+  command -v curl >/dev/null 2>&1 || err "curl is required for HTTPS downloads"
   command -v tar >/dev/null 2>&1 || err "tar is required"
   command -v mktemp >/dev/null 2>&1 || err "mktemp is required"
   command -v awk >/dev/null 2>&1 || err "awk is required"
+
+  version="${ALLKEY_VERSION:-latest}"
+  if [ "$version" = latest ]; then
+    base_url="https://github.com/$REPO/releases/latest/download"
+  else
+    version="${version#v}"
+    is_version "$version" || err "invalid ALLKEY_VERSION (expected e.g. v0.7.0 or latest)"
+    base_url="https://github.com/$REPO/releases/download/v$version"
+  fi
 
   tmp_dir="$(mktemp -d)"
   staged=""
@@ -129,22 +107,35 @@ main() {
   [ -f "$extracted" ] && [ ! -L "$extracted" ] \
     || err "expected regular binary '${asset}' not found in archive"
 
-  mkdir -p "$install_dir"
+  mkdir -p -- "$install_dir"
+  install_dir="$(CDPATH='' cd -P -- "$install_dir/" && pwd -P)"
   dest="${install_dir}/allkey"
+  [ ! -d "$dest" ] && [ ! -L "$dest" ] || err "refusing directory or symlink: $dest"
   staged="$(mktemp "${install_dir}/.allkey.tmp.XXXXXX")"
   cp "$extracted" "$staged"
   chmod 0755 "$staged"
+
+  reported="$("$staged" --version </dev/null)" || err "candidate failed --version"
+  reported_version="${reported#allkey }"
+  [ "$reported" = "allkey $reported_version" ] && is_version "$reported_version" \
+    || err "invalid allkey --version output"
+  [ "$version" = latest ] || [ "$reported_version" = "$version" ] \
+    || err "expected allkey $version, got $reported"
+
   mv -f "$staged" "$dest"
   staged=""
 
-  printf 'Installed %s (%s)\n' "$dest" "$("$dest" --version)"
+  printf 'Installed %s (%s)\n' "$dest" "$reported"
 
+  case "$install_dir" in
+    *:*) printf 'Cannot add a directory containing ":" to PATH.\n'; return ;;
+  esac
   norm_dir="${install_dir%/}"
   case ":${PATH:-}:" in
     *":${norm_dir}:"* | *":${norm_dir}/:"*) ;;
     *)
       printf '\nNote: %s is not in your PATH. Add it to your shell profile:\n' "$install_dir"
-      printf '  export PATH="%s:$PATH"\n' "$install_dir"
+      printf '  export PATH="%s:$PATH"\n' "$(printf '%s' "$install_dir" | sed 's/["$\\`]/\\&/g')"
       ;;
   esac
 }

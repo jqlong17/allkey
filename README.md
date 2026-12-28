@@ -49,7 +49,7 @@
 
 ```bash
 # macOS (Apple Silicon) / Linux (x86_64, ARM64) — 默认安装到 ~/.local/bin/allkey
-curl -fsSL https://raw.githubusercontent.com/jqlong17/allkey/main/install.sh | sh
+curl -q --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/jqlong17/allkey/main/install.sh | sh
 ```
 
 ```powershell

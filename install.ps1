@@ -26,14 +26,15 @@
   }
 
   $version = if ($env:ALLKEY_VERSION) { $env:ALLKEY_VERSION.Trim() } else { 'latest' }
+  $versionPattern = '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?'
   if ($version -eq 'latest') {
     $baseUrl = "https://github.com/$repo/releases/latest/download"
   } else {
-    $tag = if ($version.StartsWith('v')) { $version } else { "v$version" }
-    if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$') {
+    $version = $version -creplace '^v', ''
+    if ($version -notmatch "^$versionPattern$") {
       throw "allkey install error: invalid ALLKEY_VERSION '$version' (expected e.g. v0.7.0 or latest)."
     }
-    $baseUrl = "https://github.com/$repo/releases/download/$tag"
+    $baseUrl = "https://github.com/$repo/releases/download/v$version"
   }
 
   $installDir = if ($env:ALLKEY_INSTALL_DIR) { $env:ALLKEY_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'allkey\bin' }
@@ -83,26 +84,46 @@
       throw "allkey install error: refusing symlink/reparse point '$asset.exe'."
     }
 
-    New-Item -ItemType Directory -Path $installDir -Force | Out-Null
+    $installDir = (New-Item -ItemType Directory -Path $installDir -Force).FullName
     $dest = Join-Path $installDir 'allkey.exe'
+    if (Test-Path -LiteralPath $dest) {
+      $target = Get-Item -LiteralPath $dest -Force
+      if ($target.PSIsContainer -or ($target.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "allkey install error: refusing directory or reparse point '$dest'."
+      }
+    }
     $staged = Join-Path $installDir ('.allkey.tmp.' + [Guid]::NewGuid().ToString('N') + '.exe')
-    Copy-Item -Path $extracted -Destination $staged -Force
-    Move-Item -Path $staged -Destination $dest -Force
-    $staged = $null
+    Copy-Item -LiteralPath $extracted -Destination $staged
 
-    $ver = & $dest --version
+    $ver = & $staged --version
+    if ($LASTEXITCODE -ne 0 -or $ver -isnot [string] -or $ver -cnotmatch "^allkey $versionPattern$") {
+      throw 'allkey install error: candidate failed --version or returned invalid output.'
+    }
+    if ($version -ne 'latest' -and $ver -cne "allkey $version") {
+      throw "allkey install error: expected allkey $version, got $ver."
+    }
+
+    if ([IO.File]::Exists($dest)) {
+      [IO.File]::Replace($staged, $dest, [NullString]::Value)
+    } else {
+      [IO.File]::Move($staged, $dest)
+    }
+    $staged = $null
     Write-Host "Installed $dest ($ver)"
 
     $pathParts = ($env:PATH -split ';') | ForEach-Object { $_.TrimEnd('\') }
     $normDir = $installDir.TrimEnd('\')
-    if ($pathParts -notcontains $normDir) {
+    if ($installDir.Contains(';')) {
+      Write-Host "Cannot add a directory containing ';' to PATH."
+    } elseif ($pathParts -notcontains $normDir) {
       Write-Host ''
       Write-Host "Note: $installDir is not in your PATH. To add it for your user account, run:"
-      Write-Host "  [Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path','User') + ';$installDir', 'User')"
+      $quotedDir = $installDir.Replace("'", "''")
+      Write-Host "  [Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path','User') + ';$quotedDir', 'User')"
     }
   } finally {
-    if ($staged -and (Test-Path -Path $staged)) {
-      Remove-Item -Path $staged -Force -ErrorAction SilentlyContinue
+    if ($staged -and (Test-Path -LiteralPath $staged)) {
+      Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
     }
     if (Test-Path -Path $tmpDir) {
       Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
