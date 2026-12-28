@@ -118,13 +118,25 @@ cp "${url##*/}" "$2"
         assert_eq!(fs::read(&dest).unwrap(), b"previous");
     }
     let log = run(&mut install, &format!("v{version}"), None);
-    assert!(
-        log.lines()
-            .last()
-            .unwrap()
-            .contains(&*bin.to_string_lossy()),
-        "{log}"
-    );
+    let hint = log.trim_end().lines().last().unwrap();
+    #[cfg(unix)]
+    let path = hint
+        .split('"')
+        .nth(1)
+        .unwrap()
+        .strip_suffix(":$PATH")
+        .unwrap();
+    #[cfg(windows)]
+    let path = hint
+        .split_once("';")
+        .unwrap()
+        .1
+        .strip_suffix("', 'User')")
+        .unwrap();
+    let path = std::path::Path::new(path);
+    assert!(path.is_absolute(), "{log}");
+    // Windows can expand an 8.3 TEMP path when resolving the install directory.
+    assert_eq!(path.canonicalize().unwrap(), bin.canonicalize().unwrap());
     assert!(fs::read(&dest).unwrap() == fs::read(dir.join(asset.inner_binary)).unwrap());
     fs::remove_file(&dest).unwrap();
     run(&mut install, "latest", None);
