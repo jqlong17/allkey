@@ -866,7 +866,43 @@ fn open_regular_file_nofollow(path: &Path) -> Result<File> {
         .map_err(|e| AppError::io(&format!("Failed opening {}", path.display()), e))
 }
 
-fn extract_archive(archive_path: &Path, kind: ArchiveKind, extract_dir: &Path) -> Result<()> {
+#[cfg(windows)]
+fn extract_windows_zip(archive_path: &Path, binary: &str, extract_dir: &Path) -> Result<()> {
+    let file = open_regular_file_nofollow(archive_path)?;
+    let invalid_zip = |e| AppError::new("unsafe_archive", format!("Invalid release ZIP: {e}"));
+    let mut archive = zip::ZipArchive::new(io::BufReader::new(file)).map_err(invalid_zip)?;
+    archive.validate_header_consistency().map_err(invalid_zip)?;
+
+    // Only the platform's fixed root-level filename may be written to disk.
+    let entry = archive.by_name(binary).map_err(|e| match e {
+        zip::result::ZipError::FileNotFound => {
+            AppError::not_found(format!("Release ZIP is missing '{binary}'"))
+        }
+        _ => invalid_zip(e),
+    })?;
+    let size = entry.size();
+    if !entry.is_file() || size == 0 || size > MAX_ARCHIVE_BYTES {
+        return Err(AppError::new(
+            "unsafe_archive",
+            format!("Invalid file type or size for '{binary}' in release ZIP"),
+        ));
+    }
+    let mut out = create_new_private_file(&extract_dir.join(binary), 0o700)
+        .map_err(|e| AppError::io("Failed creating extracted binary", e))?;
+    // Read through EOF for the CRC check, bounding output even if the size is wrong.
+    let copied = io::copy(&mut entry.take(size + 1), &mut out)
+        .map_err(|e| AppError::io("Failed extracting release ZIP", e))?;
+    if copied != size {
+        return Err(AppError::new("unsafe_archive", "ZIP entry size mismatch"));
+    }
+    Ok(())
+}
+
+fn extract_archive(
+    archive_path: &Path,
+    platform: &PlatformAsset,
+    extract_dir: &Path,
+) -> Result<()> {
     let mut builder = DirBuilder::new();
     #[cfg(unix)]
     {
@@ -879,7 +915,7 @@ fn extract_archive(archive_path: &Path, kind: ArchiveKind, extract_dir: &Path) -
             e,
         )
     })?;
-    match kind {
+    match platform.archive_kind {
         ArchiveKind::TarGz => {
             let out = Command::new("tar")
                 .args(["-xzf"])
@@ -902,33 +938,11 @@ fn extract_archive(archive_path: &Path, kind: ArchiveKind, extract_dir: &Path) -
             Ok(())
         }
         ArchiveKind::Zip => {
-            #[cfg(target_os = "windows")]
+            #[cfg(windows)]
             {
-                let script = format!(
-                    "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force -ErrorAction Stop",
-                    archive_path.display().to_string().replace('\'', "''"),
-                    extract_dir.display().to_string().replace('\'', "''"),
-                );
-                let out = Command::new("powershell")
-                    .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .output()
-                    .map_err(|e| {
-                        AppError::command(format!("Failed invoking PowerShell Expand-Archive: {e}"))
-                    })?;
-                if !out.status.success() {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    return Err(AppError::command(format!(
-                        "Failed extracting {}: {}",
-                        archive_path.display(),
-                        stderr.trim()
-                    )));
-                }
-                Ok(())
+                extract_windows_zip(archive_path, platform.inner_binary, extract_dir)
             }
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(not(windows))]
             {
                 let out = Command::new("unzip")
                     .args(["-oq"])
@@ -1445,7 +1459,7 @@ fn update_via_direct(
 
     // Extract archive, verify the extracted target is a regular file (not a symlink), and swap atomically
     let extract_dir = work_dir.path.join("extracted");
-    extract_archive(&archive_path, platform.archive_kind, &extract_dir)?;
+    extract_archive(&archive_path, &platform, &extract_dir)?;
     let extracted_bin = extract_dir.join(platform.inner_binary);
     let extracted_meta = fs::symlink_metadata(&extracted_bin).map_err(|_| {
         AppError::not_found(format!(
