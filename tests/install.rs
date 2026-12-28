@@ -89,25 +89,35 @@ cp "${url##*/}" "$2"
     install
         .current_dir(dir)
         .env("ALLKEY_INSTALL_DIR", "test bin");
-    let run = |cmd: &mut Command, tag: &str, success: bool| {
+    let run = |cmd: &mut Command, tag: &str, error: Option<&str>| {
         let out = cmd.env("ALLKEY_VERSION", tag).output().unwrap();
-        assert_eq!(out.status.success(), success, "{out:?}");
+        assert_eq!(out.status.success(), error.is_none(), "{out:?}");
+        if let Some(message) = error {
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains(message),
+                "{out:?}"
+            );
+        }
         assert_eq!(fs::read_dir(&bin).unwrap().count(), 1);
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
     fs::write(&sums, format!("{:064}  {}\n", 0, asset.archive_name)).unwrap();
-    run(&mut install, "latest", false);
+    run(&mut install, "latest", Some("SHA-256 mismatch"));
     assert_eq!(fs::read(&dest).unwrap(), b"previous");
     fs::write(&sums, format!("{digest:x}  {}\n", asset.archive_name)).unwrap();
-    run(&mut install, "v99.99.99", false);
+    run(&mut install, "v99.99.99", Some("expected allkey 99.99.99"));
     assert_eq!(fs::read(&dest).unwrap(), b"previous");
     #[cfg(unix)]
     {
-        run(install.env("TEST_EXIT", "42"), "latest", false);
+        run(
+            install.env("TEST_EXIT", "42"),
+            "latest",
+            Some("candidate failed"),
+        );
         install.env_remove("TEST_EXIT");
         assert_eq!(fs::read(&dest).unwrap(), b"previous");
     }
-    let log = run(&mut install, &format!("v{version}"), true);
+    let log = run(&mut install, &format!("v{version}"), None);
     assert!(
         log.lines()
             .last()
@@ -117,9 +127,9 @@ cp "${url##*/}" "$2"
     );
     assert!(fs::read(&dest).unwrap() == fs::read(dir.join(asset.inner_binary)).unwrap());
     fs::remove_file(&dest).unwrap();
-    run(&mut install, "latest", true);
+    run(&mut install, "latest", None);
     fs::remove_file(&dest).unwrap();
     fs::create_dir(&dest).unwrap();
-    run(&mut install, version, false);
+    run(&mut install, version, Some("refusing directory"));
     assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
 }

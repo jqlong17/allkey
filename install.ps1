@@ -69,7 +69,15 @@
       throw "allkey install error: missing or invalid SHA-256 entry for $archive in SHA256SUMS.txt."
     }
 
-    $actual = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    $stream = $null
+    try {
+      $stream = [IO.File]::OpenRead($archivePath)
+      $actual = [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+    } finally {
+      if ($stream) { $stream.Dispose() }
+      $sha256.Dispose()
+    }
     if ($expected -ne $actual) {
       throw "allkey install error: SHA-256 mismatch for $archive (expected $expected, got $actual)."
     }
