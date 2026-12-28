@@ -1,16 +1,14 @@
 use allkey::update::{
-    platform_asset_for, run_update_with_runtime, InstallChannel, SemVer, UpdateMethod,
-    UpdateOptions, UpdateRuntime, DEFAULT_RELEASE_API_BASE,
+    platform_asset_for, run_update_with_runtime, InstallChannel, PlatformAsset, SemVer,
+    UpdateMethod, UpdateOptions, UpdateRuntime, DEFAULT_RELEASE_API_BASE,
 };
 use serde_json::json;
-#[cfg(unix)]
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
 use std::process::Command;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -137,7 +135,6 @@ fn default_opts() -> UpdateOptions {
     }
 }
 
-#[cfg(unix)]
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(bytes);
@@ -336,44 +333,7 @@ fn test_update_direct_e2e_tarball_verify_smoke_and_atomic_swap() {
     assert!(tar_status.success());
 
     let archive_bytes = fs::read(&archive_path).unwrap();
-    let expected_hash = sha256_hex(&archive_bytes);
-    let sums_body = format!("{expected_hash}  {}\n", platform.archive_name);
-
-    let mut asset_routes = HashMap::new();
-    asset_routes.insert(
-        format!("/files/{}", platform.archive_name),
-        (200, "application/gzip".to_string(), archive_bytes),
-    );
-    asset_routes.insert(
-        "/files/SHA256SUMS.txt".to_string(),
-        (200, "text/plain".to_string(), sums_body.into_bytes()),
-    );
-    let asset_server = MockHttpServer::start(asset_routes);
-
-    let mut api_routes = HashMap::new();
-    api_routes.insert(
-        "/releases/tags/v0.9.0".to_string(),
-        (
-            200,
-            "application/json".to_string(),
-            serde_json::to_vec(&json!({
-                "tag_name": "v0.9.0",
-                "assets": [
-                    {
-                        "name": platform.archive_name,
-                        "browser_download_url": format!("{}/files/{}", asset_server.base_url, platform.archive_name)
-                    },
-                    {
-                        "name": "SHA256SUMS.txt",
-                        "browser_download_url": format!("{}/files/SHA256SUMS.txt", asset_server.base_url)
-                    }
-                ]
-            }))
-            .unwrap(),
-        ),
-    );
-    let api_server = MockHttpServer::start(api_routes);
-
+    let (api_server, _assets, expected_hash) = serve_release(&platform, "0.9.0", archive_bytes);
     let rt = test_runtime(&api_server.base_url, &target_bin, "0.5.0", None, None);
     let mut opts = default_opts();
     opts.version = Some("0.9.0".to_string());
@@ -390,6 +350,141 @@ fn test_update_direct_e2e_tarball_verify_smoke_and_atomic_swap() {
         String::from_utf8_lossy(&ver_out.stdout).trim(),
         "allkey 0.9.0"
     );
+}
+
+fn serve_release(
+    platform: &PlatformAsset,
+    version: &str,
+    archive_bytes: Vec<u8>,
+) -> (MockHttpServer, MockHttpServer, String) {
+    let expected_hash = sha256_hex(&archive_bytes);
+    let sums_body = format!("{expected_hash}  {}\n", platform.archive_name);
+
+    let mut asset_routes = HashMap::new();
+    asset_routes.insert(
+        format!("/files/{}", platform.archive_name),
+        (200, "application/octet-stream".to_string(), archive_bytes),
+    );
+    asset_routes.insert(
+        "/files/SHA256SUMS.txt".to_string(),
+        (200, "text/plain".to_string(), sums_body.into_bytes()),
+    );
+    let asset_server = MockHttpServer::start(asset_routes);
+
+    let mut api_routes = HashMap::new();
+    api_routes.insert(
+        format!("/releases/tags/v{version}"),
+        (
+            200,
+            "application/json".to_string(),
+            serde_json::to_vec(&json!({
+                "tag_name": format!("v{version}"),
+                "assets": [
+                    {
+                        "name": platform.archive_name,
+                        "browser_download_url": format!("{}/files/{}", asset_server.base_url, platform.archive_name)
+                    },
+                    {
+                        "name": "SHA256SUMS.txt",
+                        "browser_download_url": format!("{}/files/SHA256SUMS.txt", asset_server.base_url)
+                    }
+                ]
+            }))
+            .unwrap(),
+        ),
+    );
+    (
+        MockHttpServer::start(api_routes),
+        asset_server,
+        expected_hash,
+    )
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod windows {
+    use super::*;
+    use allkey::error::Result;
+    use std::io::Cursor;
+    use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
+
+    const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+    fn zip_file(name: &str, bytes: &[u8]) -> Vec<u8> {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zip.start_file(name, options).unwrap();
+        zip.write_all(bytes).unwrap();
+        zip.finish().unwrap().into_inner()
+    }
+
+    fn update_from_zip(platform: &PlatformAsset, target: &Path, archive: Vec<u8>) -> Result<()> {
+        let (api, _assets, hash) = serve_release(platform, VERSION, archive);
+        let rt = test_runtime(&api.base_url, target, "0.0.0", None, None);
+        let opts = UpdateOptions {
+            method: UpdateMethod::Direct,
+            version: Some(VERSION.to_string()),
+            ..default_opts()
+        };
+        let report = run_update_with_runtime(&opts, &rt)?;
+        assert_eq!(report.status, "updated");
+        assert_eq!(report.sha256.as_deref(), Some(hash.as_str()));
+        Ok(())
+    }
+
+    #[test]
+    fn direct_zip_without_powershell() {
+        // Isolate PATH from parallel tests. Keep system curl.exe available for loopback HTTP.
+        if std::env::var_os("ALLKEY_TEST_NO_POWERSHELL").is_none() {
+            let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", thread::current().name().unwrap()])
+                .env("ALLKEY_TEST_NO_POWERSHELL", "1")
+                .env("PATH", system)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+
+        let platform = platform_asset_for("windows", "x86_64").unwrap();
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("allkey.exe");
+        fs::write(&target, b"original").unwrap();
+        let binary = fs::read(env!("CARGO_BIN_EXE_allkey")).unwrap();
+        let archive = zip_file(platform.inner_binary, &binary);
+        update_from_zip(&platform, &target, archive).unwrap();
+        assert!(fs::read(&target).unwrap() == binary);
+        let output = Command::new(&target).arg("--version").output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            format!("allkey {VERSION}")
+        );
+    }
+
+    #[test]
+    fn direct_zip_rejects_invalid_entries_before_replacement() {
+        let platform = platform_asset_for("windows", "x86_64").unwrap();
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("allkey.exe");
+        fs::write(&target, b"original").unwrap();
+        let name = platform.inner_binary;
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        zip.add_symlink(name, "other.exe", SimpleFileOptions::default())
+            .unwrap();
+        let symlink = zip.finish().unwrap().into_inner();
+
+        for (archive, code) in [
+            (b"invalid ZIP".to_vec(), "unsafe_archive"),
+            (zip_file(&format!("nested/{name}"), b"stub"), "not_found"),
+            (zip_file(name, b""), "unsafe_archive"),
+            (symlink, "unsafe_archive"),
+        ] {
+            let err = update_from_zip(&platform, &target, archive).unwrap_err();
+            assert_eq!(err.code, code, "{err}");
+            assert_eq!(fs::read(&target).unwrap(), b"original");
+        }
+    }
 }
 
 #[cfg(unix)]
