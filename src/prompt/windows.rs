@@ -1,23 +1,22 @@
 use super::*;
 use crate::device::Verification;
+use ::windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use std::cell::RefCell;
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, OnceLock};
-use ::windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows_sys::{
     core::w,
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
             BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, GetMonitorInfoW,
-            InvalidateRect, MonitorFromPoint, MonitorFromWindow, ScreenToClient, SetBkColor,
-            SetTextColor, UpdateWindow, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-            DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HBRUSH, HDC, HFONT, MONITORINFO,
-            MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+            InvalidateRect, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, ScreenToClient,
+            SetBkColor, SetTextColor, UpdateWindow, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+            DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HBRUSH, HDC, HFONT,
+            MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
         },
         System::{
-            Console::GetConsoleWindow,
-            LibraryLoader::GetModuleHandleW,
-            RemoteDesktop::*,
+            Console::GetConsoleWindow, LibraryLoader::GetModuleHandleW, RemoteDesktop::*,
             StationsAndDesktops::*,
         },
         UI::{
@@ -128,6 +127,7 @@ struct DialogState {
     scrollbar_drag_start_scroll: f32,
     hello_request: Option<Arc<Verification>>,
     verification: Option<std::thread::JoinHandle<Result<Zeroizing<String>>>>,
+    painted: bool,
     outcome: Option<Outcome>,
 }
 
@@ -212,63 +212,56 @@ impl DialogState {
         }
     }
 
-    fn rebuild_layout(&mut self, hwnd: HWND, keep_center: bool) {
-        let Ok(new_layout) = self
-            .renderer
-            .measure_layout(&self.request, &self.strings, &self.ui)
-        else {
-            return;
-        };
-        let height_changed = (new_layout.height - self.layout.height).abs() > 0.5;
-        self.layout = new_layout;
-        self.ui.scroll_y = self.ui.scroll_y.clamp(0.0, self.layout.card_max_scroll);
-
-        if height_changed {
-            unsafe {
-                let mut cur = RECT::default();
-                if GetWindowRect(hwnd, &mut cur) != 0 {
-                    let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-                    let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-                    let (outer_w, outer_h) = window_outer_size(
-                        self.layout.width,
-                        self.layout.height,
-                        style,
-                        ex_style,
-                        self.dpi as u32,
-                    );
-                    let mut x = cur.left;
-                    let mut y = if keep_center {
-                        let old_h = cur.bottom - cur.top;
-                        cur.top + (old_h - outer_h) / 2
-                    } else {
-                        cur.top
-                    };
-                    if let Some((work, _)) = monitor_info_for_window(hwnd) {
-                        x = x.clamp(work.left, (work.right - outer_w).max(work.left));
-                        y = y.clamp(work.top, (work.bottom - outer_h).max(work.top));
-                    }
-                    SetWindowPos(
-                        hwnd,
-                        null_mut(),
-                        x,
-                        y,
-                        outer_w,
-                        outer_h,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                    let mut client = RECT::default();
-                    if GetClientRect(hwnd, &mut client) != 0 {
-                        self.renderer.resize(
-                            (client.right - client.left).max(1) as u32,
-                            (client.bottom - client.top).max(1) as u32,
-                            self.dpi,
-                        );
-                    }
-                }
-            }
-        }
-        self.sync_edit_control();
+    fn rebuild_layout(&mut self, hwnd: HWND, suggested: Option<RECT>) {
+        self.painted = false;
         unsafe {
+            let mut cur = RECT::default();
+            if GetWindowRect(hwnd, &mut cur) == 0 {
+                return self.finish(hwnd, Outcome::Unavailable);
+            }
+            let monitor = match suggested {
+                Some(r) => monitor_rect_and_dpi(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST)),
+                None => monitor_info_for_window(hwnd),
+            };
+            let Some((work, _)) = monitor else {
+                return self.finish(hwnd, Outcome::Unavailable);
+            };
+            let dpi = self.dpi as u32;
+            let Ok(layout) = self.renderer.measure_layout_capped(
+                &self.request,
+                &self.strings,
+                &self.ui,
+                client_budget(work, dpi),
+            ) else {
+                return self.finish(hwnd, Outcome::Unavailable);
+            };
+            self.layout = layout;
+            self.ui.scroll_y = self.ui.scroll_y.clamp(0.0, self.layout.card_max_scroll);
+            let (w, h) =
+                window_outer_size(self.layout.width, self.layout.height, STYLE, EX_STYLE, dpi);
+            let (x, y) = suggested
+                .map_or((cur.left, cur.top + (cur.bottom - cur.top - h) / 2), |r| {
+                    (r.left, r.top)
+                });
+            let x = x.clamp(work.left, (work.right - w).max(work.left));
+            let y = y.clamp(work.top, (work.bottom - h).max(work.top));
+            if h > work.bottom - work.top
+                || w > work.right - work.left
+                || SetWindowPos(hwnd, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE) == 0
+            {
+                return self.finish(hwnd, Outcome::Unavailable);
+            }
+            // Nested WM_SIZE cannot borrow the state during SetWindowPos.
+            let mut client = RECT::default();
+            if GetClientRect(hwnd, &mut client) == 0 {
+                return self.finish(hwnd, Outcome::Unavailable);
+            }
+            self.renderer.resize(
+                client.right.max(1) as u32,
+                client.bottom.max(1) as u32,
+                self.dpi,
+            );
+            self.sync_edit_control();
             InvalidateRect(hwnd, null(), 0);
         }
     }
@@ -277,7 +270,9 @@ impl DialogState {
         self.ui.focus = target;
         self.ui.show_focus_ring = from_keyboard && target != ControlId::PasswordInput;
         unsafe {
-            if target == ControlId::PasswordInput && !self.ui.use_device && !self.edit_hwnd.is_null()
+            if target == ControlId::PasswordInput
+                && !self.ui.use_device
+                && !self.edit_hwnd.is_null()
             {
                 self.ui.edit_focused = true;
                 SetFocus(self.edit_hwnd);
@@ -314,7 +309,7 @@ impl DialogState {
                 SendMessageW(self.edit_hwnd, EM_SETPASSWORDCHAR, PASSWORD_CHAR, 0);
             }
         }
-        self.rebuild_layout(hwnd, true);
+        self.rebuild_layout(hwnd, None);
         let next_focus = if self.ui.use_device {
             ControlId::PrimaryButton
         } else {
@@ -349,6 +344,7 @@ impl DialogState {
             return;
         }
         self.ui.remember = !self.ui.remember;
+        self.painted = false;
         unsafe {
             InvalidateRect(hwnd, null(), 0);
         }
@@ -359,12 +355,13 @@ impl DialogState {
             self.outcome = Some(outcome);
         }
         unsafe {
-            DestroyWindow(hwnd);
+            // Wake GetMessage even when this was a synchronous sent message.
+            PostMessageW(hwnd, WM_NULL, 0, 0);
         }
     }
 
     fn submit(&mut self, hwnd: HWND) {
-        if self.ui.verifying {
+        if !self.painted || self.ui.verifying {
             return;
         }
         if !local_desktop() {
@@ -394,7 +391,7 @@ impl DialogState {
             self.ui.verifying = true;
             self.ui.hovered = None;
             self.ui.pressed = None;
-            self.rebuild_layout(hwnd, false);
+            self.rebuild_layout(hwnd, None);
             self.apply_focus(hwnd, ControlId::CancelButton, false);
         } else {
             let len = unsafe {
@@ -562,6 +559,14 @@ unsafe fn monitor_rect_and_dpi(
     Some((info.rcWork, dpi))
 }
 
+const STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+const EX_STYLE: u32 = WS_EX_DLGMODALFRAME;
+
+fn client_budget(work: RECT, dpi: u32) -> f32 {
+    let (_, frame) = unsafe { window_outer_size(WINDOW_WIDTH_DIP, 0.0, STYLE, EX_STYLE, dpi) };
+    px_to_dip((work.bottom - work.top - frame).max(0), dpi as f32).floor()
+}
+
 unsafe fn window_outer_size(
     client_w_dip: f32,
     client_h_dip: f32,
@@ -601,6 +606,78 @@ fn ensure_window_class() -> Result<()> {
     }
 }
 
+// The window borrows this thread's RefCell only until the guard is dropped.
+// Never expose a mutable reference through GWLP_USERDATA: Win32 can dispatch
+// another message synchronously inside almost any window operation.
+struct PromptWindow<'a> {
+    hwnd: HWND,
+    state: &'a RefCell<DialogState>,
+}
+
+impl PromptWindow<'_> {
+    fn attached(&self) -> bool {
+        unsafe {
+            GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) == std::ptr::from_ref(self.state) as isize
+        }
+    }
+
+    fn run(&self) {
+        unsafe {
+            let mut msg = MSG::default();
+            while self.attached() && self.state.borrow().outcome.is_none() {
+                let status = GetMessageW(&mut msg, null_mut(), 0, 0);
+                if status <= 0 {
+                    self.state.borrow_mut().outcome = Some(if status == 0 {
+                        Outcome::Cancelled
+                    } else {
+                        Outcome::Unavailable
+                    });
+                    break;
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+
+impl Drop for PromptWindow<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            if self.attached() && DestroyWindow(self.hwnd) == 0 {
+                // Detach even if Windows refuses destruction.
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                clear_controls(self.hwnd);
+                self.state.borrow_mut().outcome = Some(Outcome::Unavailable);
+            }
+        }
+    }
+}
+
+unsafe fn clear_controls(hwnd: HWND) {
+    KillTimer(hwnd, TIMER_DEADLINE);
+    KillTimer(hwnd, TIMER_HELLO_POLL);
+    SetDlgItemTextW(hwnd, PASSWORD_ID, w!(""));
+}
+
+impl Drop for DialogState {
+    fn drop(&mut self) {
+        if let (Some(req), Some(worker)) = (&self.hello_request, &self.verification) {
+            if !worker.is_finished() {
+                req.cancel();
+            }
+        }
+        self.renderer.drop_target();
+        for handle in [self.edit_font, self.edit_bg_brush, self.edit_focused_brush] {
+            if !handle.is_null() {
+                unsafe {
+                    DeleteObject(handle);
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn ask(
     path: &Path,
     request: &Request,
@@ -617,6 +694,56 @@ pub(super) fn ask(
     let _com_guard = ComGuard::init()?;
     ensure_window_class()?;
 
+    let mut state = with_prompt_window(path, request, enrolled, deadline, |window| {
+        let hwnd = window.hwnd;
+        let cell = window.state;
+        unsafe {
+            let actual_dpi = GetDpiForWindow(hwnd);
+            if actual_dpi >= 96 && actual_dpi != cell.borrow().dpi as u32 {
+                let mut state = cell.borrow_mut();
+                state.dpi = actual_dpi as f32;
+                state.refresh_edit_font();
+                state.rebuild_layout(hwnd, None);
+            }
+
+            let theme = cell.borrow().theme;
+            apply_dwm_frame(hwnd, theme);
+            ShowWindow(hwnd, SW_SHOWNORMAL);
+            UpdateWindow(hwnd);
+            SetForegroundWindow(hwnd);
+            let focus = cell.borrow().ui.focus;
+            cell.borrow_mut().apply_focus(hwnd, focus, false);
+        }
+        window.run();
+    })?;
+    match state.outcome.unwrap_or(Outcome::Cancelled) {
+        Outcome::TimedOut => Err(timeout()),
+        Outcome::Cancelled => Err(cancelled()),
+        Outcome::Unavailable => Err(unavailable()),
+        Outcome::Approved => {
+            let password = if let Some(worker) = state.verification.take() {
+                worker.join().map_err(|_| unavailable())??
+            } else {
+                Zeroizing::new(
+                    String::from_utf16(&state.input)
+                        .map_err(|_| AppError::invalid_input("Invalid passphrase encoding"))?,
+                )
+            };
+            Ok(Answer {
+                password,
+                remember: state.ui.remember,
+            })
+        }
+    }
+}
+
+fn with_prompt_window(
+    path: &Path,
+    request: &Request,
+    enrolled: bool,
+    deadline: Instant,
+    run: impl FnOnce(&PromptWindow<'_>),
+) -> Result<DialogState> {
     let zh = detect_chinese_ui();
     let strings = Strings::new(zh);
     let theme = Theme::detect();
@@ -640,10 +767,6 @@ pub(super) fn ask(
         scrollbar_hovered: false,
         scrollbar_dragging: false,
     };
-    let layout = renderer
-        .measure_layout(request, &strings, &initial_ui)
-        .map_err(|_| unavailable())?;
-
     let (work, initial_dpi) = unsafe { active_monitor_info() }.unwrap_or((
         RECT {
             left: 0,
@@ -653,14 +776,30 @@ pub(super) fn ask(
         },
         96,
     ));
-    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    let ex_style = WS_EX_DLGMODALFRAME;
-    let (outer_w, outer_h) =
-        unsafe { window_outer_size(WINDOW_WIDTH_DIP, layout.height, style, ex_style, initial_dpi) };
+    let layout = renderer
+        .measure_layout_capped(
+            request,
+            &strings,
+            &initial_ui,
+            client_budget(work, initial_dpi),
+        )
+        .map_err(|_| unavailable())?;
+    let (outer_w, outer_h) = unsafe {
+        window_outer_size(
+            WINDOW_WIDTH_DIP,
+            layout.height,
+            STYLE,
+            EX_STYLE,
+            initial_dpi,
+        )
+    };
+    if outer_h > work.bottom - work.top || outer_w > work.right - work.left {
+        return Err(unavailable());
+    }
     let pos_x = work.left + ((work.right - work.left - outer_w) / 2).max(0);
     let pos_y = work.top + ((work.bottom - work.top - outer_h) / 2).max(0);
 
-    let mut state = Box::new(DialogState {
+    let cell = RefCell::new(DialogState {
         vault: path.to_owned(),
         request: Request {
             program: request.program.clone(),
@@ -689,15 +828,16 @@ pub(super) fn ask(
         scrollbar_drag_start_scroll: 0.0,
         hello_request: None,
         verification: None,
+        painted: false,
         outcome: None,
     });
 
     let hwnd = unsafe {
         CreateWindowExW(
-            ex_style,
+            EX_STYLE,
             w!("AllkeyPromptD2DWindow"),
             w!("allkey"),
-            style,
+            STYLE,
             pos_x,
             pos_y,
             outer_w,
@@ -705,64 +845,18 @@ pub(super) fn ask(
             null_mut(),
             null_mut(),
             GetModuleHandleW(null()),
-            (&mut *state as *mut DialogState).cast(),
+            std::ptr::from_ref(&cell).cast(),
         )
     };
     if hwnd.is_null() {
         return Err(unavailable());
     }
 
-    unsafe {
-        // Re-verify actual window DPI (handles mixed-DPI multi-monitor setups cleanly).
-        let actual_dpi = GetDpiForWindow(hwnd);
-        if actual_dpi >= 96 && (actual_dpi as f32 - state.dpi).abs() > 0.5 {
-            state.dpi = actual_dpi as f32;
-            state.refresh_edit_font();
-            let (w, h) = window_outer_size(
-                state.layout.width,
-                state.layout.height,
-                style,
-                ex_style,
-                actual_dpi,
-            );
-            let x = work.left + ((work.right - work.left - w) / 2).max(0);
-            let y = work.top + ((work.bottom - work.top - h) / 2).max(0);
-            SetWindowPos(hwnd, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-            state.sync_edit_control();
-        }
-
-        apply_dwm_frame(hwnd, state.theme);
-        ShowWindow(hwnd, SW_SHOWNORMAL);
-        UpdateWindow(hwnd);
-        SetForegroundWindow(hwnd);
-        state.apply_focus(hwnd, state.ui.focus, false);
-
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+    {
+        let window = PromptWindow { hwnd, state: &cell };
+        run(&window);
     }
-
-    match state.outcome.unwrap_or(Outcome::Cancelled) {
-        Outcome::TimedOut => Err(timeout()),
-        Outcome::Cancelled => Err(cancelled()),
-        Outcome::Unavailable => Err(unavailable()),
-        Outcome::Approved => {
-            let password = if let Some(worker) = state.verification.take() {
-                worker.join().map_err(|_| unavailable())??
-            } else {
-                Zeroizing::new(
-                    String::from_utf16(&state.input)
-                        .map_err(|_| AppError::invalid_input("Invalid passphrase encoding"))?,
-                )
-            };
-            Ok(Answer {
-                password,
-                remember: state.ui.remember,
-            })
-        }
-    }
+    Ok(cell.into_inner())
 }
 
 unsafe extern "system" fn edit_subclass_proc(
@@ -816,36 +910,13 @@ unsafe extern "system" fn edit_subclass_proc(
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DialogState;
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<DialogState>;
 
     if msg == WM_DESTROY {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        KillTimer(hwnd, TIMER_DEADLINE);
-        KillTimer(hwnd, TIMER_HELLO_POLL);
-        SetDlgItemTextW(hwnd, PASSWORD_ID, w!(""));
-        if let Some(state) = ptr.as_mut() {
-            if !state.edit_hwnd.is_null() {
-                SetWindowTextW(state.edit_hwnd, w!(""));
-            }
-            if let (Some(req), Some(worker)) = (&state.hello_request, &state.verification) {
-                if !worker.is_finished() {
-                    req.cancel();
-                }
-            }
-            state.renderer.drop_target();
-            if !state.edit_font.is_null() {
-                DeleteObject(state.edit_font);
-                state.edit_font = null_mut();
-            }
-            if !state.edit_bg_brush.is_null() {
-                DeleteObject(state.edit_bg_brush);
-                state.edit_bg_brush = null_mut();
-            }
-            if !state.edit_focused_brush.is_null() {
-                DeleteObject(state.edit_focused_brush);
-                state.edit_focused_brush = null_mut();
-            }
-            PostQuitMessage(0);
+        clear_controls(hwnd);
+        if !ptr.is_null() {
+            PostMessageW(null_mut(), WM_NULL, 0, 0);
         }
         return 0;
     }
@@ -859,8 +930,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
-    let state = &mut *ptr;
+    let Ok(mut borrow) = (*ptr).try_borrow_mut() else {
+        // Default processing still delivers window position and focus changes.
+        // Leave the update region pending until the outer dispatch returns.
+        if msg == WM_PAINT {
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    };
+    if borrow.outcome.is_some() {
+        drop(borrow);
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
 
+    let state = &mut *borrow;
     match msg {
         WM_CREATE => {
             state.refresh_brushes();
@@ -888,11 +971,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             SendMessageW(edit, EM_SETPASSWORDCHAR, PASSWORD_CHAR, 0);
             let placeholder = to_wide(state.strings.password_placeholder);
             SendMessageW(edit, EM_SETCUEBANNER, 1, placeholder.as_ptr() as isize);
-            let prev_proc = SetWindowLongPtrW(
-                edit,
-                GWLP_WNDPROC,
-                edit_subclass_proc as *const () as isize,
-            );
+            let prev_proc =
+                SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_subclass_proc as *const () as isize);
             SetWindowLongPtrW(edit, GWLP_USERDATA, prev_proc);
             state.sync_edit_control();
 
@@ -910,12 +990,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
-            BeginPaint(hwnd, &mut ps);
+            state.painted = false;
+            if BeginPaint(hwnd, &mut ps).is_null() {
+                state.finish(hwnd, Outcome::Unavailable);
+                return 0;
+            }
             let mut client = RECT::default();
-            GetClientRect(hwnd, &mut client);
+            if GetClientRect(hwnd, &mut client) == 0 || client.right <= 0 || client.bottom <= 0 {
+                EndPaint(hwnd, &ps);
+                state.finish(hwnd, Outcome::Unavailable);
+                return 0;
+            }
             let w_px = (client.right - client.left).max(1) as u32;
             let h_px = (client.bottom - client.top).max(1) as u32;
-            let _ = state.renderer.paint(
+            let result = state.renderer.paint(
                 hwnd,
                 w_px,
                 h_px,
@@ -925,48 +1013,27 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 &state.layout,
                 &state.ui,
             );
-            EndPaint(hwnd, &ps);
+            state.painted = EndPaint(hwnd, &ps) != 0 && result.is_ok();
+            if !state.painted {
+                state.finish(hwnd, Outcome::Unavailable);
+            }
             0
         }
         WM_SIZE => {
             let w_px = (lp & 0xFFFF) as u32;
             let h_px = ((lp >> 16) & 0xFFFF) as u32;
+            state.painted = false;
             state.renderer.resize(w_px, h_px, state.dpi);
+            InvalidateRect(hwnd, null(), 0);
             0
         }
         WM_DPICHANGED => {
             let new_dpi = (wp & 0xFFFF) as u32;
             if new_dpi >= 96 {
                 state.dpi = new_dpi as f32;
-                let suggested = &*(lp as *const RECT);
-                let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-                let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-                let (w, h) = window_outer_size(
-                    state.layout.width,
-                    state.layout.height,
-                    style,
-                    ex_style,
-                    new_dpi,
-                );
-                SetWindowPos(
-                    hwnd,
-                    null_mut(),
-                    suggested.left,
-                    suggested.top,
-                    w,
-                    h,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+                let suggested = *(lp as *const RECT);
                 state.refresh_edit_font();
-                state.sync_edit_control();
-                let mut client = RECT::default();
-                GetClientRect(hwnd, &mut client);
-                state.renderer.resize(
-                    (client.right - client.left).max(1) as u32,
-                    (client.bottom - client.top).max(1) as u32,
-                    state.dpi,
-                );
-                InvalidateRect(hwnd, null(), 0);
+                state.rebuild_layout(hwnd, Some(suggested));
             }
             0
         }
@@ -1019,6 +1086,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     return 1;
                 }
             }
+            drop(borrow);
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_MOUSEMOVE => {
@@ -1078,12 +1146,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             state.ui.show_focus_ring = false;
 
             if let Some(thumb) = state.layout.scrollbar_thumb(state.ui.scroll_y) {
-                let wide_thumb = render::rect(
-                    thumb.left - 4.0,
-                    thumb.top,
-                    thumb.right + 4.0,
-                    thumb.bottom,
-                );
+                let wide_thumb =
+                    render::rect(thumb.left - 4.0, thumb.top, thumb.right + 4.0, thumb.bottom);
                 if hit_rect(wide_thumb, x, y) {
                     state.ui.scrollbar_dragging = true;
                     state.scrollbar_drag_anchor_y = y;
@@ -1175,6 +1239,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
                 return 0;
             }
+            drop(borrow);
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_APP_SUBMIT => {
@@ -1209,10 +1274,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             0
         }
         WM_TIMER if wp == TIMER_HELLO_POLL => {
-            if state
-                .verification
-                .as_ref()
-                .is_some_and(|worker| worker.is_finished())
+            if state.painted
+                && state
+                    .verification
+                    .as_ref()
+                    .is_some_and(|worker| worker.is_finished())
             {
                 state.finish(hwnd, Outcome::Approved);
             } else if !local_desktop() {
@@ -1224,13 +1290,55 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             state.finish(hwnd, Outcome::Cancelled);
             0
         }
-        _ => DefWindowProcW(hwnd, msg, wp, lp),
+        _ => {
+            // Default processing can start a modal move/menu loop (including DPI changes).
+            drop(borrow);
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_prompt_handles_reentry_and_early_quit() {
+        let _dpi = DpiContextGuard::enter_per_monitor_v2();
+        let _com = ComGuard::init().unwrap();
+        ensure_window_class().unwrap();
+        let path = Path::new("synthetic.age");
+        let req = Request::new(path, "demo.exe", &[], &[], false, false);
+        let mut handles = (null_mut(), null_mut());
+        let state = with_prompt_window(
+            path,
+            &req,
+            true,
+            Instant::now() + TIMEOUT,
+            |window| unsafe {
+                let hwnd = window.hwnd;
+                let edit = window.state.borrow().edit_hwnd;
+                handles = (hwnd, edit);
+                assert!(window.attached());
+                // Switching modes resizes the parent and synchronously re-enters wnd_proc.
+                window.state.borrow_mut().toggle_mode(hwnd);
+                assert!(!window.state.borrow().ui.use_device);
+                SetWindowTextW(edit, w!("synthetic"));
+                assert_ne!(GetWindowTextLengthW(edit), 0);
+                // A hidden prompt has no successful paint and cannot approve.
+                SendMessageW(hwnd, WM_APP_SUBMIT, 0, 0);
+                assert_eq!(window.state.borrow().outcome, None);
+                PostQuitMessage(0);
+                window.run();
+            },
+        )
+        .unwrap();
+        assert_eq!(state.outcome, Some(Outcome::Cancelled));
+        unsafe {
+            assert_eq!(IsWindow(handles.0), 0);
+            assert_eq!(IsWindow(handles.1), 0);
+        }
+    }
 
     #[test]
     fn teardown_empties_the_password_control_and_kills_both_timers() {
@@ -1384,6 +1492,19 @@ mod tests {
                 scrollbar_dragging: false,
             };
             let layout = renderer.measure_layout(&req, &strings, &state).unwrap();
+            let work = RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 984,
+            };
+            let budget = client_budget(work, 192);
+            let compact = renderer
+                .measure_layout_capped(&req, &strings, &state, budget)
+                .unwrap();
+            assert!(compact.height <= budget);
+            assert!(compact.cancel_rect.bottom <= budget);
+            assert!(compact.card_max_scroll > 0.0);
             assert_eq!(layout.width, WINDOW_WIDTH_DIP);
             assert!(layout.height > 300.0 && layout.height < 640.0);
             assert!(layout.unredacted_badge.is_some());

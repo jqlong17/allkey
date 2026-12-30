@@ -647,6 +647,38 @@ impl Renderer {
         strings: &Strings,
         state: &UiState,
     ) -> windows::core::Result<Layout> {
+        self.measure_with_card_limit(request, strings, state, MAX_CARD_CONTENT_DIP)
+    }
+
+    pub(super) fn measure_layout_capped(
+        &self,
+        request: &Request,
+        strings: &Strings,
+        state: &UiState,
+        max_height: f32,
+    ) -> windows::core::Result<Layout> {
+        let layout = self.measure_layout(request, strings, state)?;
+        let overflow = layout.height - max_height.floor();
+        if overflow <= 0.0 {
+            return Ok(layout);
+        }
+
+        // Keep the footer fixed and reflow the card with room for its scrollbar.
+        let visible = layout.card_inner_rect.bottom - layout.card_inner_rect.top;
+        let limit = (visible - overflow).max(24.0);
+        if limit >= visible {
+            return Ok(layout);
+        }
+        self.measure_with_card_limit(request, strings, state, limit)
+    }
+
+    fn measure_with_card_limit(
+        &self,
+        request: &Request,
+        strings: &Strings,
+        state: &UiState,
+        card_limit: f32,
+    ) -> windows::core::Result<Layout> {
         let x0 = OUTER_PAD_DIP;
         let mut y = 14.0;
 
@@ -790,14 +822,14 @@ impl Renderer {
 
         let (mut card_entries, mut card_divider_y, mut card_content_height) =
             measure_card(inner_w_full)?;
-        let needs_scroll = card_content_height > MAX_CARD_CONTENT_DIP;
+        let needs_scroll = card_content_height > card_limit;
         if needs_scroll {
             let (e, d, h) = measure_card(inner_w_full - 12.0)?;
             card_entries = e;
             card_divider_y = d;
             card_content_height = h;
         }
-        let visible_card_h = card_content_height.min(MAX_CARD_CONTENT_DIP);
+        let visible_card_h = card_content_height.min(card_limit);
         let card_rect = rect(
             x0,
             y,
@@ -1015,10 +1047,13 @@ impl Renderer {
         if let Some(rt) = &self.target {
             unsafe {
                 rt.SetDpi(dpi, dpi);
-                let _ = rt.Resize(&D2D_SIZE_U {
+                let size = D2D_SIZE_U {
                     width: width_px.max(1),
                     height: height_px.max(1),
-                });
+                };
+                if rt.Resize(&size).is_err() {
+                    self.drop_target();
+                }
             }
         }
     }
@@ -1082,7 +1117,33 @@ impl Renderer {
         layout: &Layout,
         state: &UiState,
     ) -> windows::core::Result<()> {
-        let rt = self.ensure_target(raw_hwnd, width_px, height_px, dpi)?;
+        let mut retried = false;
+        loop {
+            let result = self
+                .ensure_target(raw_hwnd, width_px, height_px, dpi)
+                .and_then(|rt| self.paint_frame(rt, dpi, theme, request, layout, state));
+            match result {
+                Err(err) if err.code().0 == D2DERR_RECREATE_TARGET_HR => {
+                    self.drop_target();
+                    if retried {
+                        return Err(err);
+                    }
+                    retried = true;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    fn paint_frame(
+        &self,
+        rt: ID2D1HwndRenderTarget,
+        dpi: f32,
+        theme: Theme,
+        request: &Request,
+        layout: &Layout,
+        state: &UiState,
+    ) -> windows::core::Result<()> {
         let brush = |color: Rgba| -> windows::core::Result<ID2D1SolidColorBrush> {
             unsafe { rt.CreateSolidColorBrush(&color.to_d2d(), None) }
         };
@@ -1097,8 +1158,10 @@ impl Renderer {
         let b_accent_soft = brush(theme.accent_soft)?;
         let b_focus = brush(theme.focus_ring)?;
 
-        unsafe {
-            rt.BeginDraw();
+        let b_warn_bg = brush(theme.warn_bg)?;
+        let b_warn_text = brush(theme.warn_text)?;
+
+        let draw = || unsafe {
             rt.Clear(Some(&theme.bg.to_d2d()));
 
             // 1. Header vector unlock icon
@@ -1186,8 +1249,6 @@ impl Renderer {
                 None,
             );
 
-            let b_warn_bg = brush(theme.warn_bg)?;
-            let b_warn_text = brush(theme.warn_text)?;
             for entry in &layout.card_entries {
                 if let Some(pr) = entry.pill_rect {
                     let shifted = rect(
@@ -1532,17 +1593,16 @@ impl Renderer {
             if state.show_focus_ring && state.focus == ControlId::CancelButton {
                 draw_focus_ring(&rt, layout.cancel_rect, 5.0, &b_focus);
             }
+            Ok(())
+        };
 
-            let end = rt.EndDraw(None, None);
-            if let Err(err) = end {
-                if err.code().0 == D2DERR_RECREATE_TARGET_HR {
-                    self.target = None;
-                    return Ok(());
-                }
-                return Err(err);
-            }
+        // End the batch even when a brush allocation fails during drawing.
+        unsafe {
+            rt.BeginDraw();
+            let result = draw();
+            rt.EndDraw(None, None)?;
+            result
         }
-        Ok(())
     }
 
     unsafe fn draw_unlock_glyph(
