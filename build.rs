@@ -11,9 +11,19 @@ fn xcrun(args: &[&str]) -> PathBuf {
 
 fn main() {
     println!("cargo:rerun-if-changed=src/device/macos.swift");
+    println!("cargo:rerun-if-changed=packaging/windows/allkey.manifest");
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         // Nested clap builders can exhaust the default 1 MiB main stack in debug builds.
         println!("cargo:rustc-link-arg-bin=allkey=/STACK:4194304");
+        let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap())
+            .join("packaging")
+            .join("windows")
+            .join("allkey.manifest");
+        println!("cargo:rustc-link-arg-bin=allkey=/MANIFEST:EMBED");
+        println!(
+            "cargo:rustc-link-arg-bin=allkey=/MANIFESTINPUT:{}",
+            manifest.display()
+        );
     }
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
