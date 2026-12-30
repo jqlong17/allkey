@@ -29,7 +29,7 @@ use linux as desktop;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 const SHARED_MINUTES: u64 = 15;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(target_os = "linux")]
 const SCOPE_NOTE: &str =
     "Run once by default. Sharing unlocks the whole vault for other commands by this OS user.";
 
@@ -255,7 +255,7 @@ pub(crate) fn load_for_run(
                 return Err(vault_locked());
             }
             let request = Request::new(path, program, keys, presets, all, exec.is_some());
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", windows)))]
             let request = request.description();
             let answer = desktop::ask(path, &request, enrolled, deadline)?;
             if Instant::now() >= deadline {
@@ -404,6 +404,8 @@ struct Request {
     presets: Vec<String>,
     more: usize,
     all: bool,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    unredacted: bool,
 }
 
 impl Request {
@@ -440,6 +442,7 @@ impl Request {
             presets,
             more: count.saturating_sub(Self::LIMIT),
             all,
+            unredacted,
         }
     }
 
@@ -449,6 +452,38 @@ impl Request {
             .cloned()
             .chain(self.presets.iter().map(|p| format!("{preset} {p}")))
             .collect()
+    }
+
+    #[cfg(any(target_os = "macos", windows, test))]
+    fn display_details(&self, zh: bool) -> (String, Vec<String>) {
+        let mut title = if zh {
+            "请求的凭据"
+        } else {
+            "Requested credentials"
+        }
+        .to_owned();
+        if self.all {
+            let all = if zh {
+                "全部键值凭据"
+            } else {
+                "All key-value secrets"
+            };
+            return (title, vec![all.into()]);
+        }
+        if self.more > 0 {
+            let more = if zh {
+                format!("（另有 {} 项）", self.more)
+            } else {
+                format!(" (+{} more)", self.more)
+            };
+            title.push_str(&more);
+        }
+        let mut items = self.items(if zh { "预设" } else { "preset" });
+        for name in &mut items {
+            // Only the display label gets soft line breaks. Keep the original key for lookup.
+            *name = name.replace('_', "_\u{200b}");
+        }
+        (title, items)
     }
 
     fn description(&self) -> String {

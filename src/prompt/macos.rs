@@ -64,34 +64,7 @@ fn unlock_icon(zh: bool) -> Option<Retained<NSImage>> {
 }
 
 fn request_details(request: &Request, zh: bool) -> (String, Vec<String>) {
-    let mut title = if zh {
-        "请求的凭据"
-    } else {
-        "Requested credentials"
-    }
-    .to_owned();
-    if request.all {
-        let all = if zh {
-            "全部键值凭据"
-        } else {
-            "All key-value secrets"
-        };
-        return (title, vec![all.into()]);
-    }
-    if request.more > 0 {
-        let more = if zh {
-            format!("（另有 {} 项）", request.more)
-        } else {
-            format!(" (+{} more)", request.more)
-        };
-        title.push_str(&more);
-    }
-    let mut items = request.items(if zh { "预设" } else { "preset" });
-    for name in &mut items {
-        // Only the display label gets soft line breaks. Keep the original key for lookup.
-        *name = name.replace('_', "_\u{200b}");
-    }
-    (title, items)
+    request.display_details(zh)
 }
 
 fn accessory(
